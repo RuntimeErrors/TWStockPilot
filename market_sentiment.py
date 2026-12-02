@@ -1,0 +1,1003 @@
+"""
+market_sentiment.py
+TWStockPilot 市場情緒與大盤均線趨勢分析模組
+
+功能：
+1. 全球情緒指標：VIX 恐慌指數、CNN Fear & Greed Index、FRED 高收益債利差 / 10Y-2Y 利差
+2. 大盤均線趨勢（Yahoo Finance 近 2 年日 K）：
+   - 監控 台股加權 (^TWII)、台股櫃買 (^TWOII)、S&P 500 (^GSPC)、那斯達克 (^IXIC)、費城半導體 (^SOX)
+   - 計算 MA5 / MA10 / MA20(月) / MA60(季) / MA120(半年) / MA240(年)、RSI14、乖離率
+   - 偵測昨日 vs 今日的均線突破 / 跌破、MA5xMA20 與 MA20xMA60 黃金/死亡交叉
+3. 台股籌碼情緒（FinMind API，失敗時自動降級）：
+   - 全市場三大法人買賣超（外資、投信、自營商、合計，今日與近 5 日）
+   - 外資台指期（TX）淨未平倉口數與日變化
+   - 全市場融資餘額變化與大盤融資維持率
+4. 綜合情緒評分（0~100）與 5 級分類，輸出 reports/market_sentiment.json
+5. 支援 Telegram 智慧推播（always / alert / none / auto）
+"""
+
+import argparse
+import concurrent.futures
+import json
+import os
+import re
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Optional
+
+import numpy as np
+import pandas as pd
+import requests
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+
+# ============================================================
+# 1. 常數與環境設定
+# ============================================================
+TW_TZ = timezone(timedelta(hours=8))
+REPORT_DIR = Path("reports")
+CACHE_DIR = Path("cache")
+REPORT_DIR.mkdir(exist_ok=True)
+CACHE_DIR.mkdir(exist_ok=True)
+
+SENTIMENT_JSON_PATH = REPORT_DIR / "market_sentiment.json"
+MACRO_CACHE_PATH = CACHE_DIR / "macro_cache.json"
+
+FINMIND_TOKEN = os.getenv("FINMIND_TOKEN", "").strip()
+TG_BOT_TOKEN = os.getenv("TG_BOT_TOKEN", "").strip()
+TG_CHAT_ID = os.getenv("TG_CHAT_ID", "").strip()
+PORTAL_URL = os.getenv("PORTAL_URL", "https://runtimeerrors.github.io/TWStockPilot/")
+
+YAHOO_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json,text/plain,*/*",
+}
+
+MONITORED_INDICES = [
+    {"symbol": "^TWII", "finmind_id": "TAIEX", "name": "台股加權", "region": "TW", "weight": 0.35},
+    {"symbol": "^TWOII", "finmind_id": "TPEx", "name": "台股櫃買", "region": "TW", "weight": 0.20},
+    {"symbol": "^GSPC", "finmind_id": None, "name": "S&P 500", "region": "US", "weight": 0.20},
+    {"symbol": "^IXIC", "finmind_id": None, "name": "那斯達克", "region": "US", "weight": 0.10},
+    {"symbol": "^SOX", "finmind_id": None, "name": "費城半導體", "region": "US", "weight": 0.15},
+]
+
+MA_WINDOWS = [5, 10, 20, 60, 120, 240]
+MA_LABELS = {
+    5: "5日線",
+    10: "10日線",
+    20: "月線(MA20)",
+    60: "季線(MA60)",
+    120: "半年線(MA120)",
+    240: "年線(MA240)",
+}
+MAJOR_MA_WINDOWS = (20, 60, 120, 240)
+
+
+def _clamp(val: float, lo: float = 0.0, hi: float = 100.0) -> float:
+    return max(lo, min(hi, float(val)))
+
+
+def _safe_round(val: Any, digits: int = 2) -> Optional[float]:
+    if val is None:
+        return None
+    try:
+        f = float(val)
+        if np.isnan(f) or np.isinf(f):
+            return None
+        return round(f, digits)
+    except Exception:
+        return None
+
+
+def classify_sentiment(score: float) -> dict:
+    """將 0~100 綜合情緒分數轉為 5 級情緒標籤與配色。"""
+    s = _clamp(score)
+    if s < 25:
+        return {"level": "極度恐慌", "en": "Extreme Fear", "emoji": "😱", "color": "#ef4444"}
+    if s < 45:
+        return {"level": "偏向恐慌", "en": "Fear", "emoji": "😰", "color": "#f97316"}
+    if s <= 55:
+        return {"level": "中性觀望", "en": "Neutral", "emoji": "😐", "color": "#eab308"}
+    if s < 75:
+        return {"level": "偏向樂觀", "en": "Greed", "emoji": "😊", "color": "#22c55e"}
+    return {"level": "極度貪婪", "en": "Extreme Greed", "emoji": "🔥", "color": "#10b981"}
+
+
+# ============================================================
+# 2. Yahoo Finance 歷史 K 線與均線突破 / 跌破偵測
+# ============================================================
+def fetch_yahoo_history(symbol: str, range_str: str = "2y", interval: str = "1d") -> pd.DataFrame:
+    """從 Yahoo Finance Chart API 取得歷史日 K 線 (OHLCV)。"""
+    url = f"https://query2.finance.yahoo.com/v8/finance/chart/{symbol}"
+    params = {"range": range_str, "interval": interval}
+    try:
+        resp = requests.get(url, params=params, headers=YAHOO_HEADERS, timeout=12)
+        if resp.status_code != 200:
+            print(f"⚠️ Yahoo {symbol} HTTP {resp.status_code}")
+            return pd.DataFrame()
+        payload = resp.json()
+        chart = payload.get("chart", {})
+        if chart.get("error") or not chart.get("result"):
+            print(f"⚠️ Yahoo {symbol} API error: {chart.get('error')}")
+            return pd.DataFrame()
+
+        res = chart["result"][0]
+        timestamps = res.get("timestamp") or []
+        quote_list = res.get("indicators", {}).get("quote") or []
+        if not timestamps or not quote_list:
+            return pd.DataFrame()
+
+        q = quote_list[0]
+        df = pd.DataFrame({
+            "timestamp": timestamps,
+            "Open": q.get("open"),
+            "High": q.get("high"),
+            "Low": q.get("low"),
+            "Close": q.get("close"),
+            "Volume": q.get("volume"),
+        })
+        df["Date"] = pd.to_datetime(df["timestamp"], unit="s", utc=True).dt.tz_convert(TW_TZ).dt.strftime("%Y-%m-%d")
+        for col in ["Open", "High", "Low", "Close", "Volume"]:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+        df = df.dropna(subset=["Close"])
+        # 同一天若因盤中即時點造成重複，取最後一筆
+        df = df.drop_duplicates(subset=["Date"], keep="last").sort_values("Date").reset_index(drop=True)
+        return df
+    except Exception as e:
+        print(f"⚠️ Yahoo {symbol} 下載例外: {e}")
+        return pd.DataFrame()
+
+
+def fetch_finmind_index_history(data_id: str, days: int = 730) -> pd.DataFrame:
+    """從 FinMind TaiwanStockPrice 抓取台股指數（如 TAIEX、TPEx）歷史日 K 作為備援。"""
+    sd = (datetime.now(TW_TZ) - timedelta(days=days)).strftime("%Y-%m-%d")
+    raw = _finmind_get("TaiwanStockPrice", start_date=sd, data_id=data_id)
+    if raw.empty or "close" not in raw.columns:
+        return pd.DataFrame()
+    df = raw.rename(columns={
+        "date": "Date",
+        "open": "Open",
+        "max": "High",
+        "min": "Low",
+        "close": "Close",
+        "Trading_Volume": "Volume",
+    }).copy()
+    for col in ["Open", "High", "Low", "Close", "Volume"]:
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+    df = df.dropna(subset=["Close"]).drop_duplicates(subset=["Date"], keep="last").sort_values("Date").reset_index(drop=True)
+    return df
+
+
+def analyze_index_trend(idx_meta: dict) -> dict:
+    """計算單一大盤指數的 MA5~MA240、RSI14、乖離率與突破/跌破訊號。"""
+    symbol = idx_meta["symbol"]
+    name = idx_meta["name"]
+    finmind_id = idx_meta.get("finmind_id")
+
+    # 台股櫃買 Yahoo ^TWOII 常回傳 404，直接優先或備援 FinMind
+    if symbol == "^TWOII" and finmind_id:
+        df = fetch_finmind_index_history(finmind_id, days=730)
+    else:
+        df = fetch_yahoo_history(symbol, range_str="2y", interval="1d")
+        if (df.empty or len(df) < 25) and finmind_id:
+            df = fetch_finmind_index_history(finmind_id, days=730)
+
+    if df.empty or len(df) < 25:
+        return {
+            "symbol": symbol,
+            "name": name,
+            "region": idx_meta["region"],
+            "weight": idx_meta["weight"],
+            "error": "無法取得足夠歷史行情資料",
+            "signals": [],
+        }
+
+    for w in MA_WINDOWS:
+        df[f"MA{w}"] = df["Close"].rolling(w).mean()
+
+    # RSI14 (Wilder's EMA)
+    delta = df["Close"].diff()
+    gain = delta.where(delta > 0, 0.0).ewm(alpha=1 / 14, adjust=False).mean()
+    loss = (-delta.where(delta < 0, 0.0)).ewm(alpha=1 / 14, adjust=False).mean()
+    df["RSI14"] = 100.0 - (100.0 / (1.0 + gain / loss.replace(0, np.nan)))
+
+    curr = df.iloc[-1]
+    prev = df.iloc[-2]
+    close = float(curr["Close"])
+    prev_close = float(prev["Close"])
+    change = close - prev_close
+    change_pct = (change / prev_close * 100.0) if prev_close else 0.0
+
+    # 各均線數值、站上/跌破狀態、乖離率
+    ma_info = {}
+    above_count = 0
+    valid_ma_count = 0
+    signals = []
+
+    for w in MA_WINDOWS:
+        col = f"MA{w}"
+        curr_ma = _safe_round(curr[col], 2)
+        prev_ma = _safe_round(prev[col], 2)
+        if curr_ma is None:
+            ma_info[col] = {"value": None, "above": None, "bias_pct": None}
+            continue
+
+        valid_ma_count += 1
+        above = close >= curr_ma
+        if above:
+            above_count += 1
+        bias_pct = _safe_round((close - curr_ma) / curr_ma * 100.0, 2)
+        slope_up = (curr_ma >= prev_ma) if prev_ma is not None else None
+        ma_info[col] = {
+            "value": curr_ma,
+            "above": above,
+            "bias_pct": bias_pct,
+            "slope_up": slope_up,
+        }
+
+        # 偵測大均線突破 / 跌破事件 (MA20 / MA60 / MA120 / MA240)
+        if w in MAJOR_MA_WINDOWS and prev_ma is not None:
+            is_big_ma = w >= 60
+            label = MA_LABELS[w]
+            if prev_close <= prev_ma and close > curr_ma:
+                signals.append({
+                    "index_name": name,
+                    "symbol": symbol,
+                    "type": "breakout",
+                    "direction": "bull",
+                    "severity": "high" if is_big_ma else "medium",
+                    "ma": col,
+                    "title": f"{name} 突破{label}",
+                    "detail": f"收盤 {close:,.2f} 站上 {col} ({curr_ma:,.2f})",
+                })
+            elif prev_close >= prev_ma and close < curr_ma:
+                signals.append({
+                    "index_name": name,
+                    "symbol": symbol,
+                    "type": "breakdown",
+                    "direction": "bear",
+                    "severity": "critical" if is_big_ma else "medium",
+                    "ma": col,
+                    "title": f"{name} 跌破{label}",
+                    "detail": f"收盤 {close:,.2f} 跌破 {col} ({curr_ma:,.2f})",
+                })
+
+    # 偵測均線交叉（MA5xMA20、MA20xMA60）
+    for fast_w, slow_w, sev in [(5, 20, "medium"), (20, 60, "high")]:
+        f_curr = _safe_round(curr[f"MA{fast_w}"], 4)
+        s_curr = _safe_round(curr[f"MA{slow_w}"], 4)
+        f_prev = _safe_round(prev[f"MA{fast_w}"], 4)
+        s_prev = _safe_round(prev[f"MA{slow_w}"], 4)
+        if None not in (f_curr, s_curr, f_prev, s_prev):
+            if f_prev <= s_prev and f_curr > s_curr:
+                signals.append({
+                    "index_name": name,
+                    "symbol": symbol,
+                    "type": "golden_cross",
+                    "direction": "bull",
+                    "severity": sev,
+                    "ma": f"MA{fast_w}xMA{slow_w}",
+                    "title": f"{name} MA{fast_w}/MA{slow_w} 黃金交叉",
+                    "detail": f"MA{fast_w} ({f_curr:,.1f}) 上穿 MA{slow_w} ({s_curr:,.1f})",
+                })
+            elif f_prev >= s_prev and f_curr < s_curr:
+                signals.append({
+                    "index_name": name,
+                    "symbol": symbol,
+                    "type": "death_cross",
+                    "direction": "bear",
+                    "severity": "critical" if slow_w >= 60 else sev,
+                    "ma": f"MA{fast_w}xMA{slow_w}",
+                    "title": f"{name} MA{fast_w}/MA{slow_w} 死亡交叉",
+                    "detail": f"MA{fast_w} ({f_curr:,.1f}) 跌破 MA{slow_w} ({s_curr:,.1f})",
+                })
+
+    # 計算單一指數的技術趨勢分數 (0~100)
+    # 1) 均線站上比例 (最高 60 分)
+    ma_weights = {5: 8, 10: 8, 20: 12, 60: 14, 120: 9, 240: 9}
+    ma_pos_score = 0.0
+    ma_pos_max = 0.0
+    for w, wt in ma_weights.items():
+        info = ma_info.get(f"MA{w}", {})
+        if info.get("above") is not None:
+            ma_pos_max += wt
+            if info["above"]:
+                ma_pos_score += wt
+    ma_ratio_score = (ma_pos_score / ma_pos_max * 60.0) if ma_pos_max > 0 else 30.0
+
+    # 2) 多空排列加成 (最高 20 分)
+    ma20_v = ma_info["MA20"]["value"]
+    ma60_v = ma_info["MA60"]["value"]
+    ma240_v = ma_info["MA240"]["value"]
+    align_score = 10.0
+    trend_status = "震盪整理"
+    if ma20_v and ma60_v:
+        if close > ma20_v > ma60_v and (ma240_v is None or ma60_v > ma240_v):
+            align_score = 20.0
+            trend_status = "強勢多頭排列"
+        elif close > ma20_v and close > ma60_v:
+            align_score = 16.0
+            trend_status = "偏多格局"
+        elif close < ma20_v < ma60_v and (ma240_v is None or ma60_v < ma240_v):
+            align_score = 0.0
+            trend_status = "空頭排列"
+        elif close < ma20_v and close < ma60_v:
+            align_score = 4.0
+            trend_status = "偏空警戒"
+        elif close >= ma60_v:
+            align_score = 12.0
+            trend_status = "季線之上震盪"
+        else:
+            align_score = 7.0
+            trend_status = "季線之下反彈"
+
+    # 3) RSI 動能分數 (最高 20 分)
+    rsi14 = _safe_round(curr["RSI14"], 1)
+    if rsi14 is not None:
+        # RSI 30 -> 4 分, 50 -> 10 分, 70 -> 18 分
+        rsi_score = _clamp((rsi14 - 20.0) / 60.0 * 20.0, 0.0, 20.0)
+    else:
+        rsi_score = 10.0
+
+    tech_score = _safe_round(_clamp(ma_ratio_score + align_score + rsi_score), 1)
+
+    return {
+        "symbol": symbol,
+        "name": name,
+        "region": idx_meta["region"],
+        "weight": idx_meta["weight"],
+        "date": str(curr["Date"]),
+        "close": _safe_round(close, 2),
+        "change": _safe_round(change, 2),
+        "change_pct": _safe_round(change_pct, 2),
+        "rsi14": rsi14,
+        "ma": ma_info,
+        "above_ma_count": above_count,
+        "total_ma_count": valid_ma_count,
+        "trend_status": trend_status,
+        "tech_score": tech_score,
+        "signals": signals,
+        "error": None,
+    }
+
+
+# ============================================================
+# 3. 全球情緒指標：VIX、CNN Fear & Greed、FRED 利差
+# ============================================================
+def fetch_vix_sentiment() -> dict:
+    """抓取 VIX 恐慌指數最新值與近 5 日變化。"""
+    df = fetch_yahoo_history("^VIX", range_str="1mo", interval="1d")
+    if df.empty:
+        return {"value": None, "error": "無法取得 VIX 資料"}
+
+    curr = float(df["Close"].iloc[-1])
+    prev = float(df["Close"].iloc[-2]) if len(df) >= 2 else curr
+    chg = curr - prev
+    chg_pct = (chg / prev * 100.0) if prev else 0.0
+    chg_5d = (curr - float(df["Close"].iloc[-6])) if len(df) >= 6 else None
+
+    if curr < 15:
+        status = "低波動樂觀"
+    elif curr < 20:
+        status = "正常偏穩"
+    elif curr < 25:
+        status = "警戒升溫"
+    elif curr < 30:
+        status = "市場恐慌"
+    else:
+        status = "極度恐慌"
+
+    # VIX -> 情緒分數（VIX 12 => ~85 分, VIX 20 => 50 分, VIX 35 => ~10 分）
+    score = _clamp(100.0 - (curr - 10.0) * 3.2, 0.0, 100.0)
+
+    return {
+        "value": _safe_round(curr, 2),
+        "change": _safe_round(chg, 2),
+        "change_pct": _safe_round(chg_pct, 2),
+        "change_5d": _safe_round(chg_5d, 2),
+        "date": str(df["Date"].iloc[-1]),
+        "status": status,
+        "score": _safe_round(score, 1),
+        "error": None,
+    }
+
+
+def _finmind_get(dataset: str, start_date: str, data_id: Optional[str] = None) -> pd.DataFrame:
+    """直接呼叫 FinMind v4 REST API，具備逾時控制與錯誤保護。"""
+    params: dict[str, str] = {"dataset": dataset, "start_date": start_date}
+    if data_id:
+        params["data_id"] = data_id
+    if FINMIND_TOKEN:
+        params["token"] = FINMIND_TOKEN
+    try:
+        resp = requests.get("https://api.finmindtrade.com/api/v4/data", params=params, timeout=20)
+        if resp.status_code == 200:
+            body = resp.json()
+            if body.get("status") == 200 and body.get("data"):
+                return pd.DataFrame(body["data"])
+            msg = body.get("msg", "")
+            if msg:
+                print(f"⚠️ FinMind {dataset} 回應: {msg}")
+        else:
+            print(f"⚠️ FinMind {dataset} HTTP {resp.status_code}")
+    except Exception as e:
+        print(f"⚠️ FinMind {dataset} 請求失敗: {e}")
+    return pd.DataFrame()
+
+
+def fetch_cnn_fear_greed() -> dict:
+    """取得 CNN Fear & Greed Index（優先 CNN 官方 JSON，備援 FinMind）。"""
+    # 1. CNN 官方 API
+    cnn_url = "https://production.dataviz.cnn.io/index/fearandgreed/graphdata"
+    headers = {
+        "User-Agent": YAHOO_HEADERS["User-Agent"],
+        "Accept": "application/json, text/plain, */*",
+        "Referer": "https://edition.cnn.com/",
+        "Origin": "https://edition.cnn.com",
+    }
+    try:
+        resp = requests.get(cnn_url, headers=headers, timeout=12)
+        if resp.status_code == 200:
+            data = resp.json()
+            fg = data.get("fear_and_greed", {})
+            score = _safe_round(fg.get("score"), 1)
+            if score is not None:
+                rating = str(fg.get("rating", "")).title()
+                ts = str(fg.get("timestamp", ""))[:10]
+                return {
+                    "score": score,
+                    "rating": rating,
+                    "previous_close": _safe_round(fg.get("previous_close"), 1),
+                    "previous_1_week": _safe_round(fg.get("previous_1_week"), 1),
+                    "date": ts,
+                    "source": "CNN",
+                    "error": None,
+                }
+    except Exception as e:
+        print(f"⚠️ CNN Fear & Greed 直接抓取失敗: {e}")
+
+    # 2. Fallback: FinMind CnnFearGreedIndex
+    sd = (datetime.now(TW_TZ) - timedelta(days=30)).strftime("%Y-%m-%d")
+    df = _finmind_get("CnnFearGreedIndex", start_date=sd)
+    if not df.empty and "fear_greed" in df.columns:
+        df = df.sort_values("date")
+        last = df.iloc[-1]
+        score = _safe_round(last["fear_greed"], 1)
+        prev_score = _safe_round(df.iloc[-2]["fear_greed"], 1) if len(df) >= 2 else None
+        if score is not None:
+            return {
+                "score": score,
+                "rating": str(last.get("fear_greed_emotion", "")).title(),
+                "previous_close": prev_score,
+                "previous_1_week": None,
+                "date": str(last.get("date", "")),
+                "source": "FinMind",
+                "error": None,
+            }
+
+    return {"score": None, "rating": None, "source": None, "error": "無法取得 CNN 恐慌貪婪指數"}
+
+
+def fetch_fred_latest(series_id: str) -> Optional[float]:
+    """讀取 FRED 最新數據（含本地 macro_cache.json 備援）。"""
+    cache: dict = {}
+    if MACRO_CACHE_PATH.exists():
+        try:
+            cache = json.loads(MACRO_CACHE_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            cache = {}
+
+    url = f"https://fred.stlouisfed.org/data/{series_id}.txt"
+    try:
+        resp = requests.get(url, headers=YAHOO_HEADERS, timeout=12)
+        if resp.status_code == 200:
+            for line in reversed(resp.text.strip().splitlines()):
+                m = re.search(r"(\d{4}-\d{2}-\d{2})\s+([\-\d\.]+)", line)
+                if m:
+                    val = float(m.group(2))
+                    cache[series_id] = {
+                        "value": val,
+                        "date": m.group(1),
+                        "updated": datetime.now(TW_TZ).isoformat(),
+                    }
+                    try:
+                        MACRO_CACHE_PATH.write_text(json.dumps(cache, indent=2), encoding="utf-8")
+                    except Exception:
+                        pass
+                    return val
+    except Exception as e:
+        print(f"⚠️ FRED {series_id} 抓取失敗: {e}")
+
+    if series_id in cache:
+        return _safe_round(cache[series_id].get("value"), 4)
+    return None
+
+
+# ============================================================
+# 4. 台股專屬籌碼情緒（FinMind）
+# ============================================================
+def fetch_tw_chips_sentiment() -> dict:
+    """抓取台股整體三大法人買賣超、外資台指期未平倉、全市場融資餘額與融資維持率。"""
+    now = datetime.now(TW_TZ)
+    sd = (now - timedelta(days=30)).strftime("%Y-%m-%d")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        f_inst = ex.submit(_finmind_get, "TaiwanStockTotalInstitutionalInvestors", sd)
+        f_fut = ex.submit(_finmind_get, "TaiwanFuturesInstitutionalInvestors", sd, "TX")
+        f_margin = ex.submit(_finmind_get, "TaiwanStockTotalMarginPurchaseShortSale", sd)
+        f_maint = ex.submit(_finmind_get, "TaiwanTotalExchangeMarginMaintenance", sd)
+
+        df_inst = f_inst.result()
+        df_fut = f_fut.result()
+        df_margin = f_margin.result()
+        df_maint = f_maint.result()
+
+    chips: dict[str, Any] = {
+        "institutional": None,
+        "futures_oi": None,
+        "margin": None,
+        "margin_maintenance": None,
+        "score": None,
+        "summary_tags": [],
+    }
+    sub_scores: list[tuple[float, float]] = []  # (score, weight)
+
+    # ── 4.1 全市場三大法人買賣超（換算為億元）──
+    if not df_inst.empty and {"date", "name", "buy", "sell"}.issubset(df_inst.columns):
+        di = df_inst.copy()
+        di["net"] = (pd.to_numeric(di["buy"], errors="coerce") - pd.to_numeric(di["sell"], errors="coerce")) / 1e8
+        piv = di.pivot_table(index="date", columns="name", values="net", aggfunc="sum").fillna(0.0).sort_index()
+
+        # 合併外資（含外資自營）與自營商（含避險）
+        foreign_cols = [c for c in piv.columns if "Foreign" in c]
+        trust_cols = [c for c in piv.columns if "Investment_Trust" in c]
+        dealer_cols = [c for c in piv.columns if "Dealer" in c and "Foreign" not in c]
+
+        daily_foreign = piv[foreign_cols].sum(axis=1) if foreign_cols else pd.Series(0.0, index=piv.index)
+        daily_trust = piv[trust_cols].sum(axis=1) if trust_cols else pd.Series(0.0, index=piv.index)
+        daily_dealer = piv[dealer_cols].sum(axis=1) if dealer_cols else pd.Series(0.0, index=piv.index)
+        daily_total = daily_foreign + daily_trust + daily_dealer
+
+        latest_date = str(piv.index[-1])
+        today_foreign = _safe_round(daily_foreign.iloc[-1], 2)
+        today_trust = _safe_round(daily_trust.iloc[-1], 2)
+        today_dealer = _safe_round(daily_dealer.iloc[-1], 2)
+        today_total = _safe_round(daily_total.iloc[-1], 2)
+
+        sum5_foreign = _safe_round(daily_foreign.tail(5).sum(), 2)
+        sum5_trust = _safe_round(daily_trust.tail(5).sum(), 2)
+        sum5_total = _safe_round(daily_total.tail(5).sum(), 2)
+
+        chips["institutional"] = {
+            "date": latest_date,
+            "today_foreign_b": today_foreign,
+            "today_trust_b": today_trust,
+            "today_dealer_b": today_dealer,
+            "today_total_b": today_total,
+            "sum5_foreign_b": sum5_foreign,
+            "sum5_trust_b": sum5_trust,
+            "sum5_total_b": sum5_total,
+        }
+
+        # 評分：近 5 日三大法人累計買賣超（±500億對應 20~80 分）+ 今日方向微調
+        s_inst = _clamp(50.0 + (sum5_total or 0.0) / 500.0 * 35.0 + (today_total or 0.0) / 200.0 * 15.0)
+        sub_scores.append((s_inst, 0.45))
+        if sum5_total is not None:
+            if sum5_total >= 300:
+                chips["summary_tags"].append("法人5日大買")
+            elif sum5_total <= -300:
+                chips["summary_tags"].append("法人5日大賣")
+
+    # ── 4.2 外資台指期（TX）未平倉淨口數 ──
+    if not df_fut.empty and {"date", "institutional_investors", "long_open_interest_balance_volume", "short_open_interest_balance_volume"}.issubset(df_fut.columns):
+        dfu = df_fut.copy()
+        mask_fi = dfu["institutional_investors"].astype(str).str.contains("外資|Foreign", case=False, na=False)
+        df_fi = dfu[mask_fi].copy()
+        if not df_fi.empty:
+            df_fi["long_oi"] = pd.to_numeric(df_fi["long_open_interest_balance_volume"], errors="coerce").fillna(0)
+            df_fi["short_oi"] = pd.to_numeric(df_fi["short_open_interest_balance_volume"], errors="coerce").fillna(0)
+            df_fi["net_oi"] = df_fi["long_oi"] - df_fi["short_oi"]
+            by_date = df_fi.groupby("date")["net_oi"].sum().sort_index()
+
+            net_oi = int(by_date.iloc[-1])
+            oi_change = int(by_date.iloc[-1] - by_date.iloc[-2]) if len(by_date) >= 2 else 0
+            chips["futures_oi"] = {
+                "date": str(by_date.index[-1]),
+                "foreign_net_oi": net_oi,
+                "daily_change": oi_change,
+            }
+
+            # 外資期貨淨空單常見區間約 -40,000 ~ +10,000（基準偏移到 -15,000 為中性偏謹慎）
+            s_fut = _clamp(55.0 + (net_oi + 15000.0) / 30000.0 * 35.0 + oi_change / 5000.0 * 10.0)
+            sub_scores.append((s_fut, 0.35))
+            if net_oi <= -40000:
+                chips["summary_tags"].append("外資期貨重空")
+            elif net_oi >= 5000:
+                chips["summary_tags"].append("外資期貨翻多")
+
+    # ── 4.3 全市場大盤融資金額餘額（FinMind MarginPurchaseMoney 單位為元 → 億元）──
+    if not df_margin.empty and {"date", "name", "TodayBalance"}.issubset(df_margin.columns):
+        dm = df_margin[df_margin["name"] == "MarginPurchaseMoney"].copy()
+        if not dm.empty:
+            dm["bal_b"] = pd.to_numeric(dm["TodayBalance"], errors="coerce") / 1e8  # 元 -> 億元
+            dm = dm.dropna(subset=["bal_b"]).sort_values("date")
+            if not dm.empty:
+                bal = _safe_round(dm["bal_b"].iloc[-1], 2)
+                chg_1d = _safe_round(dm["bal_b"].iloc[-1] - dm["bal_b"].iloc[-2], 2) if len(dm) >= 2 else None
+                chg_5d = _safe_round(dm["bal_b"].iloc[-1] - dm["bal_b"].iloc[-6], 2) if len(dm) >= 6 else None
+                chips["margin"] = {
+                    "date": str(dm["date"].iloc[-1]),
+                    "balance_b": bal,
+                    "change_1d_b": chg_1d,
+                    "change_5d_b": chg_5d,
+                }
+                # 融資小增屬人氣回溫，大減代表散戶去槓桿恐慌
+                c5 = chg_5d or 0.0
+                s_margin = _clamp(50.0 + c5 / 120.0 * 30.0)
+                sub_scores.append((s_margin, 0.20))
+
+    # ── 4.4 大盤融資維持率 ──
+    if not df_maint.empty and "TotalExchangeMarginMaintenance" in df_maint.columns:
+        dmm = df_maint.copy()
+        dmm["val"] = pd.to_numeric(dmm["TotalExchangeMarginMaintenance"], errors="coerce")
+        dmm = dmm.dropna(subset=["val"]).sort_values("date")
+        if not dmm.empty:
+            maint_val = _safe_round(dmm["val"].iloc[-1], 2)
+            chips["margin_maintenance"] = {
+                "date": str(dmm["date"].iloc[-1]),
+                "ratio": maint_val,
+            }
+            if maint_val is not None and maint_val < 145:
+                chips["summary_tags"].append("融資維持率警戒")
+
+    if sub_scores:
+        total_w = sum(w for _, w in sub_scores)
+        chips["score"] = _safe_round(sum(s * w for s, w in sub_scores) / total_w, 1)
+
+    return chips
+
+
+# ============================================================
+# 5. 綜合市場情緒分析主函式
+# ============================================================
+def analyze_market_sentiment(save_json: bool = True) -> dict:
+    """執行完整的全球情緒 + 大盤均線趨勢 + 台股籌碼分析並回傳結構化 dict。"""
+    now = datetime.now(TW_TZ)
+    timestamp_str = now.strftime("%Y-%m-%d %H:%M (UTC+8)")
+
+    # 並行抓取所有來源
+    with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
+        idx_futs = {ex.submit(analyze_index_trend, meta): meta["symbol"] for meta in MONITORED_INDICES}
+        f_vix = ex.submit(fetch_vix_sentiment)
+        f_cnn = ex.submit(fetch_cnn_fear_greed)
+        f_hy = ex.submit(fetch_fred_latest, "BAMLH0A0HYM2")
+        f_spread = ex.submit(fetch_fred_latest, "T10Y2Y")
+        f_chips = ex.submit(fetch_tw_chips_sentiment)
+
+        idx_results_map = {}
+        for fut, sym in idx_futs.items():
+            idx_results_map[sym] = fut.result()
+
+        vix = f_vix.result()
+        cnn = f_cnn.result()
+        hy_spread = f_hy.result()
+        yield_spread = f_spread.result()
+        tw_chips = f_chips.result()
+
+    indices = [idx_results_map[m["symbol"]] for m in MONITORED_INDICES]
+
+    # ── 子維度 1：全球風險情緒 (30%) ──
+    global_parts: list[tuple[float, float]] = []
+    if cnn.get("score") is not None:
+        global_parts.append((float(cnn["score"]), 0.45))
+    if vix.get("score") is not None:
+        global_parts.append((float(vix["score"]), 0.40))
+    if hy_spread is not None:
+        # 高收益債利差：3.0% 偏樂觀 (~75分), 4.5% 中性 (~45分), 6.5%+ 恐慌 (~10分)
+        hy_score = _clamp(100.0 - (hy_spread - 2.0) * 20.0, 0.0, 100.0)
+        global_parts.append((hy_score, 0.15))
+
+    global_score = (
+        _safe_round(sum(s * w for s, w in global_parts) / sum(w for _, w in global_parts), 1)
+        if global_parts
+        else None
+    )
+
+    # ── 子維度 2：大盤技術趨勢 (40%) ──
+    tech_parts = [
+        (float(idx["tech_score"]), float(idx["weight"]))
+        for idx in indices
+        if not idx.get("error") and idx.get("tech_score") is not None
+    ]
+    tech_score = (
+        _safe_round(sum(s * w for s, w in tech_parts) / sum(w for _, w in tech_parts), 1)
+        if tech_parts
+        else None
+    )
+
+    # ── 子維度 3：台股籌碼情緒 (30%) ──
+    chips_score = tw_chips.get("score")
+
+    # ── 綜合情緒評分（動態歸一化權重）──
+    composite_parts: list[tuple[float, float]] = []
+    if global_score is not None:
+        composite_parts.append((global_score, 0.30))
+    if tech_score is not None:
+        composite_parts.append((tech_score, 0.40))
+    if chips_score is not None:
+        composite_parts.append((chips_score, 0.30))
+
+    overall_score = (
+        _safe_round(sum(s * w for s, w in composite_parts) / sum(w for _, w in composite_parts), 1)
+        if composite_parts
+        else 50.0
+    )
+    classification = classify_sentiment(overall_score)
+
+    # ── 彙整所有事件警報 ──
+    alerts: list[dict] = []
+    for idx in indices:
+        alerts.extend(idx.get("signals", []))
+
+    # 僅在至少具備大盤技術趨勢資料時，才觸發綜合極端情緒警報（避免離線時誤報）
+    if tech_score is not None and len(composite_parts) >= 2:
+        if overall_score <= 25:
+            alerts.append({
+                "index_name": "綜合情緒",
+                "symbol": "SENTIMENT",
+                "type": "extreme_fear",
+                "direction": "bear",
+                "severity": "critical",
+                "ma": "",
+                "title": f"市場情緒進入極度恐慌 ({overall_score})",
+                "detail": "多項風險指標與趨勢同步轉弱，留意系統性風險或超跌反彈契機",
+            })
+        elif overall_score >= 75:
+            alerts.append({
+                "index_name": "綜合情緒",
+                "symbol": "SENTIMENT",
+                "type": "extreme_greed",
+                "direction": "bull",
+                "severity": "high",
+                "ma": "",
+                "title": f"市場情緒進入極度貪婪 ({overall_score})",
+                "detail": "市場熱度偏高，留意追高乖離過大風險",
+            })
+
+    if vix.get("value") is not None and (
+        vix["value"] >= 25 or (vix.get("change_pct") is not None and vix["change_pct"] >= 15)
+    ):
+        alerts.append({
+            "index_name": "VIX 恐慌指數",
+            "symbol": "^VIX",
+            "type": "vix_spike",
+            "direction": "bear",
+            "severity": "critical" if vix["value"] >= 30 else "high",
+            "ma": "",
+            "title": f"VIX 飆升警示：{vix['value']} ({vix['change_pct']:+.1f}%)",
+            "detail": f"狀態：{vix['status']}，市場避險情緒明顯升溫",
+        })
+
+    # 依嚴重度排序（critical > high > medium）
+    sev_order = {"critical": 0, "high": 1, "medium": 2}
+    alerts.sort(key=lambda a: sev_order.get(a.get("severity", "medium"), 3))
+
+    result = {
+        "updated_at": timestamp_str,
+        "updated_iso": now.isoformat(),
+        "overall": {
+            "score": overall_score,
+            **classification,
+        },
+        "sub_scores": {
+            "global_sentiment": global_score,
+            "market_trend": tech_score,
+            "tw_chips": chips_score,
+        },
+        "global_indicators": {
+            "vix": vix,
+            "cnn_fear_greed": cnn,
+            "high_yield_spread": _safe_round(hy_spread, 2),
+            "yield_spread_10y2y": _safe_round(yield_spread, 2),
+        },
+        "indices": indices,
+        "tw_chips": tw_chips,
+        "alerts": alerts,
+    }
+
+    if save_json:
+        try:
+            SENTIMENT_JSON_PATH.write_text(
+                json.dumps(result, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            print(f"💾 已寫入市場情緒報告：{SENTIMENT_JSON_PATH}")
+        except Exception as e:
+            print(f"⚠️ 寫入 {SENTIMENT_JSON_PATH} 失敗: {e}")
+
+    return result
+
+
+# ============================================================
+# 6. Telegram 推播格式化與傳送
+# ============================================================
+def format_telegram_message(data: dict, session_label: str = "市場情緒與大盤趨勢") -> str:
+    ov = data["overall"]
+    sub = data["sub_scores"]
+    gi = data["global_indicators"]
+    vix = gi.get("vix", {})
+    cnn = gi.get("cnn_fear_greed", {})
+    chips = data.get("tw_chips", {})
+    alerts = data.get("alerts", [])
+
+    lines = [
+        f"📡 TWStockPilot｜{session_label}",
+        f"🕒 {data['updated_at']}",
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"{ov['emoji']} 綜合市場情緒：{ov['score']}/100【{ov['level']}】",
+        (
+            f"  • 全球情緒：{sub['global_sentiment'] if sub['global_sentiment'] is not None else 'N/A'}"
+            f" ｜ 大盤趨勢：{sub['market_trend'] if sub['market_trend'] is not None else 'N/A'}"
+            f" ｜ 台股籌碼：{sub['tw_chips'] if sub['tw_chips'] is not None else 'N/A'}"
+        ),
+    ]
+
+    # 重大警報區
+    if alerts:
+        lines.append("")
+        lines.append(f"🚨 今日關鍵訊號（{len(alerts)} 筆）：")
+        for a in alerts[:8]:
+            icon = "🔴" if a["direction"] == "bear" else "🟢"
+            lines.append(f"  {icon} {a['title']}（{a['detail']}）")
+    else:
+        lines.append("")
+        lines.append("✅ 今日無重大大均線突破／跌破訊號")
+
+    # 主要大盤均線位置摘要
+    lines.append("")
+    lines.append("📊 大盤均線格局：")
+    for idx in data.get("indices", []):
+        if idx.get("error"):
+            continue
+        sign = "+" if (idx["change_pct"] or 0) >= 0 else ""
+        ma20 = idx["ma"].get("MA20", {})
+        ma60 = idx["ma"].get("MA60", {})
+        ma240 = idx["ma"].get("MA240", {})
+        m20_tag = "月▲" if ma20.get("above") else "月▼"
+        m60_tag = "季▲" if ma60.get("above") else "季▼"
+        m240_tag = ("年▲" if ma240.get("above") else "年▼") if ma240.get("above") is not None else ""
+        lines.append(
+            f"  • {idx['name']} {idx['close']:,.1f} ({sign}{idx['change_pct']:.2f}%) "
+            f"[{m20_tag} {m60_tag} {m240_tag}] {idx['trend_status']}"
+        )
+
+    # 全球情緒細項
+    lines.append("")
+    lines.append("🌍 全球風險情緒：")
+    if vix.get("value") is not None:
+        lines.append(f"  • VIX：{vix['value']} ({vix['change_pct']:+.1f}%) — {vix['status']}")
+    if cnn.get("score") is not None:
+        lines.append(f"  • CNN 恐慌貪婪：{cnn['score']}/100 ({cnn.get('rating', '')})")
+    if gi.get("high_yield_spread") is not None:
+        lines.append(f"  • 高收益債利差：{gi['high_yield_spread']}%")
+
+    # 台股籌碼細項
+    inst = chips.get("institutional")
+    fut = chips.get("futures_oi")
+    margin = chips.get("margin")
+    maint = chips.get("margin_maintenance")
+    if any([inst, fut, margin, maint]):
+        lines.append("")
+        lines.append("🏦 台股籌碼動向：")
+        if inst:
+            lines.append(
+                f"  • 三大法人({inst['date']})：今日 {inst['today_total_b']:+.1f}億"
+                f"（外資 {inst['today_foreign_b']:+.1f} / 投信 {inst['today_trust_b']:+.1f}）｜5日 {inst['sum5_total_b']:+.1f}億"
+            )
+        if fut:
+            lines.append(
+                f"  • 外資台指期({fut['date']})：淨未平倉 {fut['foreign_net_oi']:+,d} 口"
+                f"（日變動 {fut['daily_change']:+,d}）"
+            )
+        if margin:
+            c1 = f"{margin['change_1d_b']:+.1f}億" if margin.get("change_1d_b") is not None else "N/A"
+            c5 = f"{margin['change_5d_b']:+.1f}億" if margin.get("change_5d_b") is not None else "N/A"
+            lines.append(f"  • 大盤融資餘額：{margin['balance_b']:,.1f}億（日 {c1}｜5日 {c5}）")
+        if maint and maint.get("ratio") is not None:
+            lines.append(f"  • 大盤融資維持率：{maint['ratio']}%")
+
+    lines.append("")
+    lines.append(f"🔗 完整儀表板：{PORTAL_URL}")
+    return "\n".join(lines)
+
+
+def send_telegram_message(text: str) -> bool:
+    if not TG_BOT_TOKEN or not TG_CHAT_ID:
+        print("⚠️ 未設定 TG_BOT_TOKEN 或 TG_CHAT_ID，跳過 Telegram 推播。")
+        return False
+    url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage"
+    try:
+        resp = requests.post(
+            url,
+            json={
+                "chat_id": TG_CHAT_ID,
+                "text": text,
+                "disable_web_page_preview": True,
+            },
+            timeout=20,
+        )
+        if resp.status_code == 200:
+            print("📤 Telegram 市場情緒報告推播成功")
+            return True
+        print(f"❌ Telegram 推播失敗 [{resp.status_code}]: {resp.text[:200]}")
+    except Exception as e:
+        print(f"❌ Telegram 推播例外: {e}")
+    return False
+
+
+def _resolve_session_and_notify(notify_mode: str, alerts: list[dict]) -> tuple[bool, str]:
+    """依據 notify_mode 與當前台北時間決定是否推播及標題。"""
+    now = datetime.now(TW_TZ)
+    hhmm = now.hour * 100 + now.minute
+
+    if 500 <= hhmm <= 830:
+        session_label = "開盤前市場情緒快報"
+    elif 1250 <= hhmm <= 1345:
+        session_label = "尾盤均線與情緒預警"
+    elif 1630 <= hhmm <= 2100:
+        session_label = "盤後市場情緒與籌碼總結"
+    else:
+        session_label = "市場情緒與大盤趨勢分析"
+
+    if notify_mode == "none":
+        return False, session_label
+    if notify_mode == "always":
+        return True, session_label
+    if notify_mode == "alert":
+        # 有任何均線突破/跌破、交叉、極端情緒或 VIX 飆升時才推播
+        return len(alerts) > 0, session_label
+
+    # auto 模式：尾盤時段只推警報；開盤前與盤後固定推播
+    if 1250 <= hhmm <= 1345:
+        return len(alerts) > 0, session_label
+    if (500 <= hhmm <= 830) or (1630 <= hhmm <= 2100):
+        return True, session_label
+    return len(alerts) > 0, session_label
+
+
+def main():
+    parser = argparse.ArgumentParser(description="TWStockPilot 市場情緒與大盤均線趨勢分析")
+    parser.add_argument(
+        "--notify-mode",
+        choices=["auto", "always", "alert", "none"],
+        default="auto",
+        help="Telegram 推播模式：always=一律推播, alert=僅警報推播, none=不推播, auto=依時段自動判斷",
+    )
+    parser.add_argument("--session-label", default="", help="自訂推播報告標題")
+    args = parser.parse_args()
+
+    print("🚀 啟動市場情緒與大盤均線趨勢分析...")
+    data = analyze_market_sentiment(save_json=True)
+
+    ov = data["overall"]
+    print(f"📊 綜合情緒：{ov['score']}/100 ({ov['level']})｜警報數：{len(data['alerts'])}")
+
+    should_notify, auto_label = _resolve_session_and_notify(args.notify_mode, data["alerts"])
+    label = args.session_label.strip() or auto_label
+    msg = format_telegram_message(data, session_label=label)
+
+    if should_notify:
+        send_telegram_message(msg)
+    else:
+        print(f"ℹ️ 本次不發送 Telegram 推播（notify_mode={args.notify_mode}, alerts={len(data['alerts'])}）")
+
+
+if __name__ == "__main__":
+    main()

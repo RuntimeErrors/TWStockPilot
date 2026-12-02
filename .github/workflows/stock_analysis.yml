@@ -2,11 +2,23 @@ name: Daily Stock Analysis
 
 on:
   schedule:
+    # 22:00 UTC is 06:00 Taipei Time (平日開盤前更新＋美股收盤情緒快報)
+    - cron: '0 22 * * 0-4'
+    # 05:15 UTC is 13:15 Taipei Time (台股尾盤均線突破/跌破與極端情緒預警)
+    - cron: '15 5 * * 1-5'
     # 09:15 UTC is 17:15 Taipei Time (確保當日盤後籌碼資料就緒，且避開 17:00 整點塞車)
     - cron: '15 9 * * 1-5'
-    # 22:00 UTC is 06:00 Taipei Time (平日開盤前更新)
-    - cron: '0 22 * * 0-4'
   workflow_dispatch: # Allow manual trigger
+    inputs:
+      notify_mode:
+        description: 'Telegram 推播模式 (always / alert / none)'
+        required: false
+        default: 'always'
+        type: choice
+        options:
+          - always
+          - alert
+          - none
   push:
     branches:
       - main
@@ -51,6 +63,40 @@ jobs:
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: |
           python industry_analyzer.py
+
+      - name: Run Market Sentiment & Trend Analysis
+        env:
+          FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          EVENT_NAME: ${{ github.event_name }}
+          SCHEDULE_CRON: ${{ github.event.schedule }}
+          INPUT_NOTIFY_MODE: ${{ inputs.notify_mode }}
+        run: |
+          NOTIFY_MODE="auto"
+          SESSION_LABEL=""
+          if [ "$EVENT_NAME" = "push" ]; then
+            NOTIFY_MODE="none"
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            NOTIFY_MODE="${INPUT_NOTIFY_MODE:-always}"
+            SESSION_LABEL="手動市場情緒與大盤分析"
+          elif [ "$EVENT_NAME" = "schedule" ]; then
+            if [ "$SCHEDULE_CRON" = "15 5 * * 1-5" ]; then
+              NOTIFY_MODE="alert"
+              SESSION_LABEL="尾盤均線與情緒預警"
+            elif [ "$SCHEDULE_CRON" = "0 22 * * 0-4" ]; then
+              NOTIFY_MODE="always"
+              SESSION_LABEL="開盤前市場情緒快報"
+            elif [ "$SCHEDULE_CRON" = "15 9 * * 1-5" ]; then
+              NOTIFY_MODE="always"
+              SESSION_LABEL="盤後市場情緒與籌碼總結"
+            fi
+          fi
+          if [ -n "$SESSION_LABEL" ]; then
+            python market_sentiment.py --notify-mode "$NOTIFY_MODE" --session-label "$SESSION_LABEL"
+          else
+            python market_sentiment.py --notify-mode "$NOTIFY_MODE"
+          fi
 
       - name: Generate Portal Index
         if: always()

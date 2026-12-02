@@ -315,9 +315,305 @@ def fetch_dashboard_data():
     return dashboard_results
 
 # ==========================================
-# 3. HTML Generation
+# 3.5 Market Sentiment Section Rendering
+# ==========================================
+def load_or_compute_sentiment():
+    """優先讀取 15 分鐘內剛產出的 reports/market_sentiment.json，否則即時運算（不推播 TG）。"""
+    sentiment_path = report_dir / "market_sentiment.json"
+    if sentiment_path.exists():
+        try:
+            data = json.loads(sentiment_path.read_text(encoding="utf-8"))
+            updated_iso = data.get("updated_iso")
+            if updated_iso:
+                dt = datetime.fromisoformat(updated_iso)
+                age_sec = (datetime.now(TW_TZ) - dt).total_seconds()
+                if 0 <= age_sec <= 900:
+                    return data
+        except Exception as e:
+            print(f"⚠️ 讀取既有 market_sentiment.json 失敗: {e}")
+
+    try:
+        from market_sentiment import analyze_market_sentiment
+        return analyze_market_sentiment(save_json=True)
+    except Exception as e:
+        print(f"⚠️ 執行市場情緒分析失敗: {e}")
+        return None
+
+
+def render_sentiment_section(sentiment: dict) -> str:
+    """將市場情緒儀表盤、均線警示、大盤 MA 狀態表與台股籌碼轉為 HTML。"""
+    if not sentiment:
+        return ""
+
+    ov = sentiment.get("overall", {})
+    sub = sentiment.get("sub_scores", {})
+    gi = sentiment.get("global_indicators", {})
+    vix = gi.get("vix", {})
+    cnn = gi.get("cnn_fear_greed", {})
+    chips = sentiment.get("tw_chips", {})
+    alerts = sentiment.get("alerts", [])
+    indices = sentiment.get("indices", [])
+
+    score = ov.get("score", 50.0)
+    level = ov.get("level", "中性觀望")
+    emoji = ov.get("emoji", "😐")
+    color = ov.get("color", "#eab308")
+    pointer_left = max(2.0, min(98.0, float(score)))
+
+    def _fmt_score(v):
+        return f"{v:.1f}" if isinstance(v, (int, float)) else "—"
+
+    def _sub_bar(label, val, weight_txt):
+        pct = max(0.0, min(100.0, float(val))) if isinstance(val, (int, float)) else 0.0
+        bar_color = "#ef4444" if pct < 35 else ("#eab308" if pct < 55 else "#22c55e")
+        return f"""
+        <div class="sub-metric">
+            <div class="sub-metric-head">
+                <span>{label} <small style="color:#8b949e">({weight_txt})</small></span>
+                <strong>{_fmt_score(val)}</strong>
+            </div>
+            <div class="sub-bar-track">
+                <div class="sub-bar-fill" style="width:{pct:.1f}%; background:{bar_color};"></div>
+            </div>
+        </div>"""
+
+    # 1) 訊號警示區
+    if alerts:
+        alert_items = ""
+        for a in alerts[:10]:
+            cls = "alert-bear" if a.get("direction") == "bear" else "alert-bull"
+            icon = "🔻" if a.get("direction") == "bear" else "🚀"
+            sev_badge = "<span class='sev-tag'>重大</span>" if a.get("severity") == "critical" else ""
+            alert_items += f"""
+            <div class="alert-pill {cls}">
+                <div class="alert-pill-title">{icon} {a.get('title', '')} {sev_badge}</div>
+                <div class="alert-pill-detail">{a.get('detail', '')}</div>
+            </div>"""
+        alerts_html = f"""
+        <div class="alerts-box">
+            <div class="alerts-box-title">🚨 即時大盤均線與情緒訊號（{len(alerts)} 筆）</div>
+            <div class="alerts-grid">{alert_items}</div>
+        </div>"""
+    else:
+        alerts_html = """
+        <div class="alerts-box alerts-calm">
+            ✅ 目前無重大均線突破／跌破或極端情緒警報，大盤依既有趨勢運行。
+        </div>"""
+
+    # 2) 大盤均線趨勢總覽表
+    ma_rows = ""
+    for idx in indices:
+        if idx.get("error"):
+            ma_rows += f"""
+            <tr>
+                <td><strong>{idx.get('name', '')}</strong><div class="sym-sub">{idx.get('symbol', '')}</div></td>
+                <td colspan="9" style="color:#8b949e;">暫無資料（{idx.get('error')}）</td>
+            </tr>"""
+            continue
+
+        chg_pct = idx.get("change_pct") or 0.0
+        chg_color = "#3fb950" if chg_pct >= 0 else "#f85149"
+        chg_sign = "+" if chg_pct >= 0 else ""
+
+        trend_txt = idx.get("trend_status", "—")
+        if "多" in trend_txt:
+            trend_cls = "badge-bull"
+        elif "空" in trend_txt:
+            trend_cls = "badge-bear"
+        else:
+            trend_cls = "badge-neutral"
+
+        ma_cells = ""
+        ma_map = idx.get("ma", {})
+        for key in ["MA5", "MA20", "MA60", "MA120", "MA240"]:
+            info = ma_map.get(key, {})
+            val = info.get("value")
+            above = info.get("above")
+            bias = info.get("bias_pct")
+            if val is None:
+                ma_cells += "<td class='num-cell muted'>—</td>"
+            else:
+                dot = "▲" if above else "▼"
+                c_cls = "ma-above" if above else "ma-below"
+                b_txt = f"{bias:+.1f}%" if bias is not None else ""
+                ma_cells += f"<td class='num-cell'><span class='{c_cls}'>{dot} {val:,.0f}</span><div class='bias-sub'>{b_txt}</div></td>"
+
+        idx_sigs = idx.get("signals", [])
+        if idx_sigs:
+            sig_badges = "".join(
+                f"<span class='sig-chip {'sig-bear' if s['direction'] == 'bear' else 'sig-bull'}'>{s['title'].replace(idx['name'] + ' ', '')}</span>"
+                for s in idx_sigs[:2]
+            )
+        else:
+            sig_badges = "<span class='muted'>—</span>"
+
+        rsi_val = idx.get("rsi14")
+        rsi_str = f"{rsi_val:.1f}" if rsi_val is not None else "—"
+
+        ma_rows += f"""
+        <tr>
+            <td><strong>{idx['name']}</strong><div class="sym-sub">{idx['symbol']}</div></td>
+            <td class="num-cell">
+                <strong>{idx['close']:,.2f}</strong>
+                <div style="color:{chg_color};font-size:0.78rem;font-weight:600;">{chg_sign}{chg_pct:.2f}%</div>
+            </td>
+            <td><span class="trend-badge {trend_cls}">{trend_txt}</span></td>
+            {ma_cells}
+            <td class="num-cell">{rsi_str}</td>
+            <td>{sig_badges}</td>
+        </tr>"""
+
+    # 3) 情緒細項與台股籌碼卡片
+    detail_cards = ""
+
+    # CNN Fear & Greed
+    if cnn.get("score") is not None:
+        cnn_cls = classify_color_for_score(cnn["score"])
+        prev_txt = f"前日 {cnn['previous_close']}" if cnn.get("previous_close") is not None else ""
+        detail_cards += f"""
+        <div class="sentiment-mini-card">
+            <div class="mini-label">CNN 恐慌貪婪指數</div>
+            <div class="mini-val" style="color:{cnn_cls}">{cnn['score']:.1f} <span class="mini-unit">/ 100</span></div>
+            <div class="mini-sub">{cnn.get('rating', '')} {('· ' + prev_txt) if prev_txt else ''}</div>
+        </div>"""
+
+    # VIX
+    if vix.get("value") is not None:
+        vix_color = "#f85149" if vix["value"] >= 25 else ("#eab308" if vix["value"] >= 20 else "#3fb950")
+        vix_chg = vix.get("change_pct") or 0.0
+        detail_cards += f"""
+        <div class="sentiment-mini-card">
+            <div class="mini-label">VIX 恐慌指數</div>
+            <div class="mini-val" style="color:{vix_color}">{vix['value']:.2f}</div>
+            <div class="mini-sub">{vix.get('status', '')} · {vix_chg:+.1f}%</div>
+        </div>"""
+
+    # 台股三大法人買賣超
+    inst = chips.get("institutional")
+    if inst:
+        t_tot = inst.get("today_total_b") or 0.0
+        s5_tot = inst.get("sum5_total_b") or 0.0
+        inst_color = "#3fb950" if t_tot >= 0 else "#f85149"
+        detail_cards += f"""
+        <div class="sentiment-mini-card">
+            <div class="mini-label">三大法人買賣超 ({inst.get('date', '')})</div>
+            <div class="mini-val" style="color:{inst_color}">{t_tot:+.1f} <span class="mini-unit">億</span></div>
+            <div class="mini-sub">外資 {inst.get('today_foreign_b', 0):+.1f} · 投信 {inst.get('today_trust_b', 0):+.1f} ｜ 5日 {s5_tot:+.1f}億</div>
+        </div>"""
+
+    # 外資台指期未平倉
+    fut = chips.get("futures_oi")
+    if fut:
+        net_oi = fut.get("foreign_net_oi", 0)
+        d_oi = fut.get("daily_change", 0)
+        fut_color = "#3fb950" if net_oi >= 0 else ("#f85149" if net_oi <= -35000 else "#eab308")
+        detail_cards += f"""
+        <div class="sentiment-mini-card">
+            <div class="mini-label">外資台指期淨未平倉 ({fut.get('date', '')})</div>
+            <div class="mini-val" style="color:{fut_color}">{net_oi:+,d} <span class="mini-unit">口</span></div>
+            <div class="mini-sub">日變動 {d_oi:+,d} 口</div>
+        </div>"""
+
+    # 大盤融資餘額 / 維持率
+    margin = chips.get("margin")
+    maint = chips.get("margin_maintenance")
+    if margin:
+        c1 = margin.get("change_1d_b")
+        c5 = margin.get("change_5d_b")
+        m_sub = f"日 {c1:+.1f}億" if c1 is not None else ""
+        if c5 is not None:
+            m_sub += f" · 5日 {c5:+.1f}億"
+        if maint and maint.get("ratio") is not None:
+            m_sub += f" ｜ 維持率 {maint['ratio']}%"
+        detail_cards += f"""
+        <div class="sentiment-mini-card">
+            <div class="mini-label">台股大盤融資餘額 ({margin.get('date', '')})</div>
+            <div class="mini-val">{margin['balance_b']:,.1f} <span class="mini-unit">億</span></div>
+            <div class="mini-sub">{m_sub}</div>
+        </div>"""
+
+    return f"""
+        <div class="section-header">
+            <span class="section-title">🧭 市場情緒與大盤均線趨勢分析</span>
+        </div>
+
+        <div class="sentiment-hero">
+            <div class="sentiment-gauge-card">
+                <div class="gauge-top">
+                    <span class="gauge-emoji">{emoji}</span>
+                    <div>
+                        <div class="gauge-label">綜合市場情緒評分</div>
+                        <div class="gauge-score" style="color:{color}">{score:.1f} <span class="gauge-level">{level}</span></div>
+                    </div>
+                </div>
+                <div class="gauge-bar-wrap">
+                    <div class="gauge-bar">
+                        <div class="gauge-pointer" style="left:{pointer_left:.1f}%;"></div>
+                    </div>
+                    <div class="gauge-ticks">
+                        <span>0 極度恐慌</span>
+                        <span>25 恐慌</span>
+                        <span>50 中性</span>
+                        <span>75 樂觀</span>
+                        <span>100 貪婪</span>
+                    </div>
+                </div>
+            </div>
+            <div class="sentiment-subs-card">
+                {_sub_bar("🌍 全球風險情緒", sub.get("global_sentiment"), "30%")}
+                {_sub_bar("📈 大盤均線趨勢", sub.get("market_trend"), "40%")}
+                {_sub_bar("🏦 台股籌碼情緒", sub.get("tw_chips"), "30%")}
+            </div>
+        </div>
+
+        {alerts_html}
+
+        <div class="sentiment-mini-grid">
+            {detail_cards}
+        </div>
+
+        <div class="ma-table-wrap">
+            <table class="ma-table">
+                <thead>
+                    <tr>
+                        <th>指數</th>
+                        <th class="num-cell">最新收盤</th>
+                        <th>趨勢格局</th>
+                        <th class="num-cell">MA5</th>
+                        <th class="num-cell">月線 MA20</th>
+                        <th class="num-cell">季線 MA60</th>
+                        <th class="num-cell">半年線 MA120</th>
+                        <th class="num-cell">年線 MA240</th>
+                        <th class="num-cell">RSI14</th>
+                        <th>今日突破／跌破</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {ma_rows}
+                </tbody>
+            </table>
+        </div>
+    """
+
+
+def classify_color_for_score(val: float) -> str:
+    if val < 25:
+        return "#ef4444"
+    if val < 45:
+        return "#f97316"
+    if val <= 55:
+        return "#eab308"
+    if val < 75:
+        return "#22c55e"
+    return "#10b981"
+
+
+# ==========================================
+# 4. HTML Generation
 # ==========================================
 def generate_html():
+    sentiment_data = load_or_compute_sentiment()
+    sentiment_html = render_sentiment_section(sentiment_data)
     dashboard_data = fetch_dashboard_data()
     
     # Generate dashboard sections HTML
@@ -535,6 +831,153 @@ def generate_html():
         .card-date {{ font-size: 0.9rem; color: #8b949e; }}
         
         .no-report {{ color: #8b949e; text-align: center; padding: 4rem; font-style: italic; }}
+
+        /* ── 市場情緒與大盤均線區塊 ── */
+        .sentiment-hero {{
+            display: grid;
+            grid-template-columns: 1.25fr 1fr;
+            gap: 1.2rem;
+            margin-bottom: 1.2rem;
+        }}
+        .sentiment-gauge-card, .sentiment-subs-card {{
+            background: #161b22;
+            border: 1px solid #30363d;
+            border-radius: 12px;
+            padding: 1.5rem;
+        }}
+        .gauge-top {{ display: flex; align-items: center; gap: 1rem; margin-bottom: 1.2rem; }}
+        .gauge-emoji {{ font-size: 2.6rem; line-height: 1; }}
+        .gauge-label {{ font-size: 0.85rem; color: #8b949e; font-weight: 600; }}
+        .gauge-score {{ font-size: 2.2rem; font-weight: 700; line-height: 1.2; }}
+        .gauge-level {{ font-size: 1rem; font-weight: 600; margin-left: 0.4rem; opacity: 0.95; }}
+        .gauge-bar-wrap {{ margin-top: 0.5rem; }}
+        .gauge-bar {{
+            position: relative;
+            height: 12px;
+            border-radius: 999px;
+            background: linear-gradient(90deg, #ef4444 0%, #f97316 25%, #eab308 50%, #22c55e 75%, #10b981 100%);
+        }}
+        .gauge-pointer {{
+            position: absolute;
+            top: -4px;
+            width: 6px;
+            height: 20px;
+            background: #f0f6fc;
+            border: 2px solid #0d1117;
+            border-radius: 4px;
+            transform: translateX(-50%);
+            box-shadow: 0 0 8px rgba(255,255,255,0.65);
+        }}
+        .gauge-ticks {{
+            display: flex;
+            justify-content: space-between;
+            font-size: 0.72rem;
+            color: #8b949e;
+            margin-top: 0.45rem;
+        }}
+        .sentiment-subs-card {{ display: flex; flex-direction: column; justify-content: center; gap: 0.95rem; }}
+        .sub-metric-head {{ display: flex; justify-content: space-between; font-size: 0.88rem; margin-bottom: 0.35rem; }}
+        .sub-bar-track {{ height: 8px; background: #21262d; border-radius: 999px; overflow: hidden; }}
+        .sub-bar-fill {{ height: 100%; border-radius: 999px; transition: width 0.3s ease; }}
+
+        .alerts-box {{
+            background: #161b22;
+            border: 1px solid #30363d;
+            border-radius: 12px;
+            padding: 1.1rem 1.3rem;
+            margin-bottom: 1.2rem;
+        }}
+        .alerts-calm {{ color: #8b949e; font-size: 0.9rem; text-align: center; }}
+        .alerts-box-title {{ font-size: 0.92rem; font-weight: 700; margin-bottom: 0.8rem; color: #f0f6fc; }}
+        .alerts-grid {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 0.8rem; }}
+        .alert-pill {{
+            border-radius: 10px;
+            padding: 0.75rem 1rem;
+            border: 1px solid #30363d;
+            background: #0d1117;
+        }}
+        .alert-bear {{ border-left: 4px solid #f85149; background: rgba(248, 81, 73, 0.08); }}
+        .alert-bull {{ border-left: 4px solid #3fb950; background: rgba(63, 185, 80, 0.08); }}
+        .alert-pill-title {{ font-size: 0.9rem; font-weight: 700; color: #f0f6fc; margin-bottom: 0.2rem; }}
+        .alert-pill-detail {{ font-size: 0.8rem; color: #8b949e; }}
+        .sev-tag {{
+            display: inline-block;
+            background: #f85149;
+            color: #fff;
+            font-size: 0.7rem;
+            padding: 1px 6px;
+            border-radius: 6px;
+            margin-left: 4px;
+            vertical-align: middle;
+        }}
+
+        .sentiment-mini-grid {{
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+            gap: 1rem;
+            margin-bottom: 1.2rem;
+        }}
+        .sentiment-mini-card {{
+            background: #161b22;
+            border: 1px solid #30363d;
+            border-radius: 12px;
+            padding: 1.1rem 1.2rem;
+        }}
+        .mini-label {{ font-size: 0.8rem; color: #8b949e; font-weight: 600; margin-bottom: 0.35rem; }}
+        .mini-val {{ font-size: 1.4rem; font-weight: 700; color: #f0f6fc; }}
+        .mini-unit {{ font-size: 0.82rem; font-weight: 400; color: #8b949e; }}
+        .mini-sub {{ font-size: 0.78rem; color: #8b949e; margin-top: 0.25rem; }}
+
+        .ma-table-wrap {{
+            overflow-x: auto;
+            background: #161b22;
+            border: 1px solid #30363d;
+            border-radius: 12px;
+            margin-bottom: 1.8rem;
+        }}
+        .ma-table {{ width: 100%; border-collapse: collapse; white-space: nowrap; font-size: 0.86rem; }}
+        .ma-table th {{
+            background: #1c2128;
+            color: #8b949e;
+            font-weight: 600;
+            font-size: 0.76rem;
+            padding: 0.75rem 0.9rem;
+            border-bottom: 1px solid #30363d;
+            text-align: left;
+        }}
+        .ma-table td {{
+            padding: 0.7rem 0.9rem;
+            border-bottom: 1px solid #21262d;
+            vertical-align: middle;
+        }}
+        .ma-table tbody tr:last-child td {{ border-bottom: none; }}
+        .ma-table tbody tr:hover {{ background: rgba(96, 165, 250, 0.06); }}
+        .num-cell {{ text-align: right !important; }}
+        .sym-sub {{ font-size: 0.74rem; color: #8b949e; }}
+        .bias-sub {{ font-size: 0.72rem; color: #8b949e; }}
+        .ma-above {{ color: #3fb950; font-weight: 600; }}
+        .ma-below {{ color: #f85149; font-weight: 600; }}
+        .muted {{ color: #6e7681; }}
+        .trend-badge {{
+            display: inline-block;
+            padding: 2px 8px;
+            border-radius: 999px;
+            font-size: 0.76rem;
+            font-weight: 600;
+        }}
+        .badge-bull {{ background: rgba(63, 185, 80, 0.16); color: #3fb950; border: 1px solid rgba(63, 185, 80, 0.35); }}
+        .badge-bear {{ background: rgba(248, 81, 73, 0.16); color: #f85149; border: 1px solid rgba(248, 81, 73, 0.35); }}
+        .badge-neutral {{ background: rgba(234, 179, 8, 0.14); color: #eab308; border: 1px solid rgba(234, 179, 8, 0.32); }}
+        .sig-chip {{
+            display: inline-block;
+            padding: 2px 7px;
+            border-radius: 6px;
+            font-size: 0.75rem;
+            font-weight: 600;
+            margin-right: 4px;
+        }}
+        .sig-bull {{ background: rgba(63, 185, 80, 0.18); color: #3fb950; }}
+        .sig-bear {{ background: rgba(248, 81, 73, 0.18); color: #f85149; }}
         
         footer {{
             text-align: center;
@@ -548,6 +991,8 @@ def generate_html():
         @media (max-width: 768px) {{
             .logo {{ font-size: 2.2rem; }}
             header {{ padding: 2.5rem 1.2rem; }}
+            .sentiment-hero {{ grid-template-columns: 1fr; }}
+            .sentiment-mini-grid {{ grid-template-columns: 1fr 1fr; gap: 0.8rem; }}
             .index-grid {{ grid-template-columns: 1fr 1fr; gap: 0.8rem; }}
             .index-price {{ font-size: 1.2rem; }}
             .card {{ padding: 1.4rem; }}
@@ -648,6 +1093,7 @@ def generate_html():
     }}
     </script>
     <main>
+        {sentiment_html}
         {dashboard_html}
 
         <div class="section-header">
