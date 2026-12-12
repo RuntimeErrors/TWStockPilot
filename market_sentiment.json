@@ -1,0 +1,378 @@
+{
+  "updated_at": "2026-12-12 10:24 (UTC+8)",
+  "updated_iso": "2026-12-12T10:24:16.998145+08:00",
+  "overall": {
+    "score": 17.4,
+    "level": "極度恐慌",
+    "en": "Extreme Fear",
+    "emoji": "😱",
+    "color": "#ef4444"
+  },
+  "sub_scores": {
+    "global_sentiment": 40.1,
+    "market_trend": 10.8,
+    "tw_chips": 3.4
+  },
+  "global_indicators": {
+    "vix": {
+      "value": 23.25,
+      "change": -2.98,
+      "change_pct": -11.36,
+      "change_5d": 1.58,
+      "date": "2026-12-11",
+      "status": "警戒升溫",
+      "score": 57.6,
+      "error": null
+    },
+    "cnn_fear_greed": {
+      "score": 24.5,
+      "rating": "Extreme Fear",
+      "previous_close": 24.1,
+      "previous_1_week": 33.7,
+      "date": "2026-12-11",
+      "source": "CNN",
+      "error": null
+    },
+    "high_yield_spread": null,
+    "yield_spread_10y2y": null
+  },
+  "indices": [
+    {
+      "symbol": "^TWII",
+      "name": "台股加權",
+      "region": "TW",
+      "weight": 0.35,
+      "date": "2026-12-11",
+      "close": 36814.39,
+      "change": -2065.73,
+      "change_pct": -5.31,
+      "rsi14": 36.1,
+      "ma": {
+        "MA5": {
+          "value": 38438.18,
+          "above": false,
+          "bias_pct": -4.22,
+          "slope_up": false
+        },
+        "MA10": {
+          "value": 39910.9,
+          "above": false,
+          "bias_pct": -7.76,
+          "slope_up": false
+        },
+        "MA20": {
+          "value": 39424.29,
+          "above": false,
+          "bias_pct": -6.62,
+          "slope_up": false
+        },
+        "MA60": {
+          "value": 44014.85,
+          "above": false,
+          "bias_pct": -16.36,
+          "slope_up": false
+        },
+        "MA120": {
+          "value": 44617.84,
+          "above": false,
+          "bias_pct": -17.49,
+          "slope_up": false
+        },
+        "MA240": {
+          "value": 40146.17,
+          "above": false,
+          "bias_pct": -8.3,
+          "slope_up": true
+        }
+      },
+      "above_ma_count": 0,
+      "total_ma_count": 6,
+      "trend_status": "偏空警戒",
+      "tech_score": 9.4,
+      "signals": [],
+      "error": null
+    },
+    {
+      "symbol": "^TWOII",
+      "name": "台股櫃買",
+      "region": "TW",
+      "weight": 0.2,
+      "date": "2026-12-11",
+      "close": 290.7,
+      "change": -19.57,
+      "change_pct": -6.31,
+      "rsi14": 41.6,
+      "ma": {
+        "MA5": {
+          "value": 301.52,
+          "above": false,
+          "bias_pct": -3.59,
+          "slope_up": false
+        },
+        "MA10": {
+          "value": 308.19,
+          "above": false,
+          "bias_pct": -5.68,
+          "slope_up": true
+        },
+        "MA20": {
+          "value": 298.98,
+          "above": false,
+          "bias_pct": -2.77,
+          "slope_up": false
+        },
+        "MA60": {
+          "value": 358.9,
+          "above": false,
+          "bias_pct": -19.0,
+          "slope_up": false
+        },
+        "MA120": {
+          "value": 379.79,
+          "above": false,
+          "bias_pct": -23.46,
+          "slope_up": false
+        },
+        "MA240": {
+          "value": 361.01,
+          "above": false,
+          "bias_pct": -19.48,
+          "slope_up": true
+        }
+      },
+      "above_ma_count": 0,
+      "total_ma_count": 6,
+      "trend_status": "空頭排列",
+      "tech_score": 7.2,
+      "signals": [
+        {
+          "index_name": "台股櫃買",
+          "symbol": "^TWOII",
+          "type": "breakdown",
+          "direction": "bear",
+          "severity": "medium",
+          "ma": "MA20",
+          "title": "台股櫃買 跌破月線(MA20)",
+          "detail": "收盤 290.70 跌破 MA20 (298.98)"
+        }
+      ],
+      "error": null
+    },
+    {
+      "symbol": "^GSPC",
+      "name": "S&P 500",
+      "region": "US",
+      "weight": 0.2,
+      "date": "2026-12-11",
+      "close": 7066.17,
+      "change": 19.6,
+      "change_pct": 0.28,
+      "rsi14": 36.7,
+      "ma": {
+        "MA5": {
+          "value": 7170.09,
+          "above": false,
+          "bias_pct": -1.45,
+          "slope_up": false
+        },
+        "MA10": {
+          "value": 7270.37,
+          "above": false,
+          "bias_pct": -2.81,
+          "slope_up": false
+        },
+        "MA20": {
+          "value": 7267.54,
+          "above": false,
+          "bias_pct": -2.77,
+          "slope_up": false
+        },
+        "MA60": {
+          "value": 7541.5,
+          "above": false,
+          "bias_pct": -6.3,
+          "slope_up": false
+        },
+        "MA120": {
+          "value": 7564.54,
+          "above": false,
+          "bias_pct": -6.59,
+          "slope_up": false
+        },
+        "MA240": {
+          "value": 7296.82,
+          "above": false,
+          "bias_pct": -3.16,
+          "slope_up": true
+        }
+      },
+      "above_ma_count": 0,
+      "total_ma_count": 6,
+      "trend_status": "偏空警戒",
+      "tech_score": 9.6,
+      "signals": [],
+      "error": null
+    },
+    {
+      "symbol": "^IXIC",
+      "name": "那斯達克",
+      "region": "US",
+      "weight": 0.1,
+      "date": "2026-12-11",
+      "close": 23587.96,
+      "change": 253.62,
+      "change_pct": 1.09,
+      "rsi14": 41.2,
+      "ma": {
+        "MA5": {
+          "value": 23767.57,
+          "above": false,
+          "bias_pct": -0.76,
+          "slope_up": false
+        },
+        "MA10": {
+          "value": 24176.59,
+          "above": false,
+          "bias_pct": -2.43,
+          "slope_up": false
+        },
+        "MA20": {
+          "value": 24110.28,
+          "above": false,
+          "bias_pct": -2.17,
+          "slope_up": false
+        },
+        "MA60": {
+          "value": 25640.19,
+          "above": false,
+          "bias_pct": -8.0,
+          "slope_up": false
+        },
+        "MA120": {
+          "value": 25829.37,
+          "above": false,
+          "bias_pct": -8.68,
+          "slope_up": false
+        },
+        "MA240": {
+          "value": 24909.02,
+          "above": false,
+          "bias_pct": -5.3,
+          "slope_up": true
+        }
+      },
+      "above_ma_count": 0,
+      "total_ma_count": 6,
+      "trend_status": "偏空警戒",
+      "tech_score": 11.1,
+      "signals": [],
+      "error": null
+    },
+    {
+      "symbol": "^SOX",
+      "name": "費城半導體",
+      "region": "US",
+      "weight": 0.15,
+      "date": "2026-12-11",
+      "close": 9167.84,
+      "change": 372.89,
+      "change_pct": 4.24,
+      "rsi14": 45.2,
+      "ma": {
+        "MA5": {
+          "value": 9023.32,
+          "above": true,
+          "bias_pct": 1.6,
+          "slope_up": false
+        },
+        "MA10": {
+          "value": 9343.01,
+          "above": false,
+          "bias_pct": -1.87,
+          "slope_up": false
+        },
+        "MA20": {
+          "value": 9334.66,
+          "above": false,
+          "bias_pct": -1.79,
+          "slope_up": false
+        },
+        "MA60": {
+          "value": 10856.66,
+          "above": false,
+          "bias_pct": -15.56,
+          "slope_up": false
+        },
+        "MA120": {
+          "value": 11465.26,
+          "above": false,
+          "bias_pct": -20.04,
+          "slope_up": false
+        },
+        "MA240": {
+          "value": 10484.02,
+          "above": false,
+          "bias_pct": -12.55,
+          "slope_up": true
+        }
+      },
+      "above_ma_count": 1,
+      "total_ma_count": 6,
+      "trend_status": "偏空警戒",
+      "tech_score": 20.4,
+      "signals": [],
+      "error": null
+    }
+  ],
+  "tw_chips": {
+    "institutional": {
+      "date": "2026-12-11",
+      "today_foreign_b": -501.88,
+      "today_trust_b": -97.16,
+      "today_dealer_b": -108.5,
+      "today_total_b": -707.54,
+      "sum5_foreign_b": -1298.69,
+      "sum5_trust_b": -175.32,
+      "sum5_total_b": -1618.95
+    },
+    "futures_oi": {
+      "date": "2026-12-11",
+      "foreign_net_oi": -96653,
+      "daily_change": 3348
+    },
+    "margin": {
+      "date": "2026-12-11",
+      "balance_b": 4238.24,
+      "change_1d_b": -95.79,
+      "change_5d_b": -131.57
+    },
+    "margin_maintenance": null,
+    "score": 3.4,
+    "summary_tags": [
+      "法人5日大賣",
+      "外資期貨重空"
+    ]
+  },
+  "alerts": [
+    {
+      "index_name": "綜合情緒",
+      "symbol": "SENTIMENT",
+      "type": "extreme_fear",
+      "direction": "bear",
+      "severity": "critical",
+      "ma": "",
+      "title": "市場情緒進入極度恐慌 (17.4)",
+      "detail": "多項風險指標與趨勢同步轉弱，留意系統性風險或超跌反彈契機"
+    },
+    {
+      "index_name": "台股櫃買",
+      "symbol": "^TWOII",
+      "type": "breakdown",
+      "direction": "bear",
+      "severity": "medium",
+      "ma": "MA20",
+      "title": "台股櫃買 跌破月線(MA20)",
+      "detail": "收盤 290.70 跌破 MA20 (298.98)"
+    }
+  ]
+}
