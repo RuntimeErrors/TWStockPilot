@@ -77,6 +77,8 @@ MA_LABELS = {
     240: "年線(MA240)",
 }
 MAJOR_MA_WINDOWS = (20, 60, 120, 240)
+# 穿越均線最小有效幅度（0.2%），過濾緊貼均線來回毛刺造成的假突破／假跌破
+MA_CROSS_MIN_CLEARANCE_PCT = 0.20
 
 
 def _clamp(val: float, lo: float = 0.0, hi: float = 100.0) -> float:
@@ -242,11 +244,12 @@ def analyze_index_trend(idx_meta: dict) -> dict:
             "slope_up": slope_up,
         }
 
-        # 偵測大均線突破 / 跌破事件 (MA20 / MA60 / MA120 / MA240)
+        # 偵測大均線突破 / 跌破事件 (MA20 / MA60 / MA120 / MA240)，加入最小有效幅度過濾毛刺
         if w in MAJOR_MA_WINDOWS and prev_ma is not None:
             is_big_ma = w >= 60
             label = MA_LABELS[w]
-            if prev_close <= prev_ma and close > curr_ma:
+            clearance_pct = abs((close - curr_ma) / curr_ma * 100.0) if curr_ma else 0.0
+            if prev_close <= prev_ma and close > curr_ma and clearance_pct >= MA_CROSS_MIN_CLEARANCE_PCT:
                 signals.append({
                     "index_name": name,
                     "symbol": symbol,
@@ -255,9 +258,9 @@ def analyze_index_trend(idx_meta: dict) -> dict:
                     "severity": "high" if is_big_ma else "medium",
                     "ma": col,
                     "title": f"{name} 突破{label}",
-                    "detail": f"收盤 {close:,.2f} 站上 {col} ({curr_ma:,.2f})",
+                    "detail": f"收盤 {close:,.2f} 站上 {col} ({curr_ma:,.2f}, +{clearance_pct:.2f}%)",
                 })
-            elif prev_close >= prev_ma and close < curr_ma:
+            elif prev_close >= prev_ma and close < curr_ma and clearance_pct >= MA_CROSS_MIN_CLEARANCE_PCT:
                 signals.append({
                     "index_name": name,
                     "symbol": symbol,
@@ -266,7 +269,7 @@ def analyze_index_trend(idx_meta: dict) -> dict:
                     "severity": "critical" if is_big_ma else "medium",
                     "ma": col,
                     "title": f"{name} 跌破{label}",
-                    "detail": f"收盤 {close:,.2f} 跌破 {col} ({curr_ma:,.2f})",
+                    "detail": f"收盤 {close:,.2f} 跌破 {col} ({curr_ma:,.2f}, -{clearance_pct:.2f}%)",
                 })
 
     # 偵測均線交叉（MA5xMA20、MA20xMA60）
@@ -394,8 +397,8 @@ def fetch_vix_sentiment() -> dict:
     else:
         status = "極度恐慌"
 
-    # VIX -> 情緒分數（VIX 12 => ~85 分, VIX 20 => 50 分, VIX 35 => ~10 分）
-    score = _clamp(100.0 - (curr - 10.0) * 3.2, 0.0, 100.0)
+    # VIX -> 情緒分數（VIX 15 => 77.5, VIX 20 => 55, VIX 25 => 32.5, VIX 30 => 10）
+    score = _clamp(100.0 - (curr - 10.0) * 4.5, 0.0, 100.0)
 
     return {
         "value": _safe_round(curr, 2),
@@ -485,8 +488,8 @@ def fetch_cnn_fear_greed() -> dict:
     return {"score": None, "rating": None, "source": None, "error": "無法取得 CNN 恐慌貪婪指數"}
 
 
-def fetch_fred_latest(series_id: str) -> Optional[float]:
-    """讀取 FRED 最新數據（含本地 macro_cache.json 備援）。"""
+def fetch_fred_latest(series_id: str, max_cache_age_days: int = 45) -> Optional[float]:
+    """讀取 FRED 最新數據（優先較快的 fredgraph.csv，次選 .txt，最後備援未過期的本地快取）。"""
     cache: dict = {}
     if MACRO_CACHE_PATH.exists():
         try:
@@ -494,9 +497,38 @@ def fetch_fred_latest(series_id: str) -> Optional[float]:
         except Exception:
             cache = {}
 
+    now = datetime.now(TW_TZ)
+
+    # 1. 優先嘗試 FRED CSV 端點（比 .txt 更輕量且較不易 timeout）
+    csv_start = (now - timedelta(days=90)).strftime("%Y-%m-%d")
+    csv_url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}&cosd={csv_start}"
+    try:
+        resp = requests.get(csv_url, headers=YAHOO_HEADERS, timeout=10)
+        if resp.status_code == 200 and "," in resp.text:
+            for line in reversed(resp.text.strip().splitlines()[1:]):
+                parts = line.strip().split(",")
+                if len(parts) >= 2 and parts[1] not in ("", "."):
+                    try:
+                        val = float(parts[1])
+                        cache[series_id] = {
+                            "value": val,
+                            "date": parts[0],
+                            "updated": now.isoformat(),
+                        }
+                        try:
+                            MACRO_CACHE_PATH.write_text(json.dumps(cache, indent=2), encoding="utf-8")
+                        except Exception:
+                            pass
+                        return val
+                    except ValueError:
+                        continue
+    except Exception as e:
+        print(f"⚠️ FRED CSV {series_id} 抓取失敗: {e}")
+
+    # 2. 次選 .txt 端點
     url = f"https://fred.stlouisfed.org/data/{series_id}.txt"
     try:
-        resp = requests.get(url, headers=YAHOO_HEADERS, timeout=12)
+        resp = requests.get(url, headers=YAHOO_HEADERS, timeout=10)
         if resp.status_code == 200:
             for line in reversed(resp.text.strip().splitlines()):
                 m = re.search(r"(\d{4}-\d{2}-\d{2})\s+([\-\d\.]+)", line)
@@ -505,7 +537,7 @@ def fetch_fred_latest(series_id: str) -> Optional[float]:
                     cache[series_id] = {
                         "value": val,
                         "date": m.group(1),
-                        "updated": datetime.now(TW_TZ).isoformat(),
+                        "updated": now.isoformat(),
                     }
                     try:
                         MACRO_CACHE_PATH.write_text(json.dumps(cache, indent=2), encoding="utf-8")
@@ -513,26 +545,44 @@ def fetch_fred_latest(series_id: str) -> Optional[float]:
                         pass
                     return val
     except Exception as e:
-        print(f"⚠️ FRED {series_id} 抓取失敗: {e}")
+        print(f"⚠️ FRED TXT {series_id} 抓取失敗: {e}")
 
+    # 3. 備援快取（過期超過 max_cache_age_days 則不納入評分避免舊資料污染）
     if series_id in cache:
-        return _safe_round(cache[series_id].get("value"), 4)
+        c_date_str = cache[series_id].get("date")
+        try:
+            c_date = datetime.strptime(c_date_str, "%Y-%m-%d").replace(tzinfo=TW_TZ)
+            if (now - c_date).days <= max_cache_age_days:
+                return _safe_round(cache[series_id].get("value"), 4)
+            print(f"ℹ️ FRED {series_id} 快取過期 ({c_date_str})，本次不納入評分")
+        except Exception:
+            return _safe_round(cache[series_id].get("value"), 4)
     return None
 
 
 # ============================================================
 # 4. 台股專屬籌碼情緒（FinMind）
 # ============================================================
+def _percentile_rank(series: pd.Series, value: float) -> Optional[float]:
+    """計算 value 在歷史序列中的百分位數 (0~100)，自動適應不同市場位階。"""
+    clean = pd.to_numeric(series, errors="coerce").dropna()
+    if len(clean) < 20:
+        return None
+    return float((clean <= value).mean() * 100.0)
+
+
 def fetch_tw_chips_sentiment() -> dict:
-    """抓取台股整體三大法人買賣超、外資台指期未平倉、全市場融資餘額與融資維持率。"""
+    """抓取台股整體三大法人買賣超、外資台指期未平倉、全市場融資餘額與融資維持率。
+    三大法人與期貨抓取近 1 年資料以計算動態百分位，避免固定門檻隨指數點位過時。"""
     now = datetime.now(TW_TZ)
-    sd = (now - timedelta(days=30)).strftime("%Y-%m-%d")
+    sd_1y = (now - timedelta(days=365)).strftime("%Y-%m-%d")
+    sd_30d = (now - timedelta(days=30)).strftime("%Y-%m-%d")
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-        f_inst = ex.submit(_finmind_get, "TaiwanStockTotalInstitutionalInvestors", sd)
-        f_fut = ex.submit(_finmind_get, "TaiwanFuturesInstitutionalInvestors", sd, "TX")
-        f_margin = ex.submit(_finmind_get, "TaiwanStockTotalMarginPurchaseShortSale", sd)
-        f_maint = ex.submit(_finmind_get, "TaiwanTotalExchangeMarginMaintenance", sd)
+        f_inst = ex.submit(_finmind_get, "TaiwanStockTotalInstitutionalInvestors", sd_1y)
+        f_fut = ex.submit(_finmind_get, "TaiwanFuturesInstitutionalInvestors", sd_1y, "TX")
+        f_margin = ex.submit(_finmind_get, "TaiwanStockTotalMarginPurchaseShortSale", sd_30d)
+        f_maint = ex.submit(_finmind_get, "TaiwanTotalExchangeMarginMaintenance", sd_30d)
 
         df_inst = f_inst.result()
         df_fut = f_fut.result()
@@ -555,7 +605,7 @@ def fetch_tw_chips_sentiment() -> dict:
         di["net"] = (pd.to_numeric(di["buy"], errors="coerce") - pd.to_numeric(di["sell"], errors="coerce")) / 1e8
         piv = di.pivot_table(index="date", columns="name", values="net", aggfunc="sum").fillna(0.0).sort_index()
 
-        # 合併外資（含外資自營）與自營商（含避險）
+        # 合併外資（含外資自營）與自營商（含避險），排除 total 避免重複計算
         foreign_cols = [c for c in piv.columns if "Foreign" in c]
         trust_cols = [c for c in piv.columns if "Investment_Trust" in c]
         dealer_cols = [c for c in piv.columns if "Dealer" in c and "Foreign" not in c]
@@ -564,6 +614,7 @@ def fetch_tw_chips_sentiment() -> dict:
         daily_trust = piv[trust_cols].sum(axis=1) if trust_cols else pd.Series(0.0, index=piv.index)
         daily_dealer = piv[dealer_cols].sum(axis=1) if dealer_cols else pd.Series(0.0, index=piv.index)
         daily_total = daily_foreign + daily_trust + daily_dealer
+        roll5_total = daily_total.rolling(5).sum().dropna()
 
         latest_date = str(piv.index[-1])
         today_foreign = _safe_round(daily_foreign.iloc[-1], 2)
@@ -574,6 +625,7 @@ def fetch_tw_chips_sentiment() -> dict:
         sum5_foreign = _safe_round(daily_foreign.tail(5).sum(), 2)
         sum5_trust = _safe_round(daily_trust.tail(5).sum(), 2)
         sum5_total = _safe_round(daily_total.tail(5).sum(), 2)
+        sum5_pct_1y = _safe_round(_percentile_rank(roll5_total, sum5_total), 1) if sum5_total is not None else None
 
         chips["institutional"] = {
             "date": latest_date,
@@ -584,15 +636,17 @@ def fetch_tw_chips_sentiment() -> dict:
             "sum5_foreign_b": sum5_foreign,
             "sum5_trust_b": sum5_trust,
             "sum5_total_b": sum5_total,
+            "sum5_percentile_1y": sum5_pct_1y,
         }
 
-        # 評分：近 5 日三大法人累計買賣超（±500億對應 20~80 分）+ 今日方向微調
-        s_inst = _clamp(50.0 + (sum5_total or 0.0) / 500.0 * 35.0 + (today_total or 0.0) / 200.0 * 15.0)
+        # 2026 高點位尺度（5日 ±2000億 / 單日 ±700億）＋ 近 1 年動態百分位融合
+        scaled_inst = _clamp(50.0 + (sum5_total or 0.0) / 2000.0 * 35.0 + (today_total or 0.0) / 700.0 * 15.0)
+        s_inst = _clamp(0.50 * sum5_pct_1y + 0.50 * scaled_inst) if sum5_pct_1y is not None else scaled_inst
         sub_scores.append((s_inst, 0.45))
         if sum5_total is not None:
-            if sum5_total >= 300:
+            if sum5_total >= 1200 or (sum5_pct_1y is not None and sum5_pct_1y >= 85):
                 chips["summary_tags"].append("法人5日大買")
-            elif sum5_total <= -300:
+            elif sum5_total <= -1200 or (sum5_pct_1y is not None and sum5_pct_1y <= 15):
                 chips["summary_tags"].append("法人5日大賣")
 
     # ── 4.2 外資台指期（TX）未平倉淨口數 ──
@@ -608,19 +662,28 @@ def fetch_tw_chips_sentiment() -> dict:
 
             net_oi = int(by_date.iloc[-1])
             oi_change = int(by_date.iloc[-1] - by_date.iloc[-2]) if len(by_date) >= 2 else 0
+            oi_change_5d = int(by_date.iloc[-1] - by_date.iloc[-6]) if len(by_date) >= 6 else oi_change
+            oi_pct_1y = _safe_round(_percentile_rank(by_date, float(net_oi)), 1)
+
             chips["futures_oi"] = {
                 "date": str(by_date.index[-1]),
                 "foreign_net_oi": net_oi,
                 "daily_change": oi_change,
+                "change_5d": oi_change_5d,
+                "percentile_1y": oi_pct_1y,
             }
 
-            # 外資期貨淨空單常見區間約 -40,000 ~ +10,000（基準偏移到 -15,000 為中性偏謹慎）
-            s_fut = _clamp(55.0 + (net_oi + 15000.0) / 30000.0 * 35.0 + oi_change / 5000.0 * 10.0)
+            # 改用「近 1 年相對水位百分位 (65%) + 短期回補/加空動能 (35%)」，自動適應 ETF 避險新常態
+            momentum_fut = _clamp(50.0 + oi_change_5d / 10000.0 * 35.0 + oi_change / 4000.0 * 15.0)
+            if oi_pct_1y is not None:
+                s_fut = _clamp(0.65 * oi_pct_1y + 0.35 * momentum_fut)
+            else:
+                s_fut = _clamp(50.0 + (net_oi + 65000.0) / 40000.0 * 35.0 + oi_change / 4000.0 * 15.0)
             sub_scores.append((s_fut, 0.35))
-            if net_oi <= -40000:
+            if (oi_pct_1y is not None and oi_pct_1y <= 15) or net_oi <= -85000:
                 chips["summary_tags"].append("外資期貨重空")
-            elif net_oi >= 5000:
-                chips["summary_tags"].append("外資期貨翻多")
+            elif (oi_pct_1y is not None and oi_pct_1y >= 80) or net_oi >= -35000:
+                chips["summary_tags"].append("外資期貨偏鬆")
 
     # ── 4.3 全市場大盤融資金額餘額（FinMind MarginPurchaseMoney 單位為元 → 億元）──
     if not df_margin.empty and {"date", "name", "TodayBalance"}.issubset(df_margin.columns):
@@ -632,15 +695,23 @@ def fetch_tw_chips_sentiment() -> dict:
                 bal = _safe_round(dm["bal_b"].iloc[-1], 2)
                 chg_1d = _safe_round(dm["bal_b"].iloc[-1] - dm["bal_b"].iloc[-2], 2) if len(dm) >= 2 else None
                 chg_5d = _safe_round(dm["bal_b"].iloc[-1] - dm["bal_b"].iloc[-6], 2) if len(dm) >= 6 else None
+                chg_5d_pct = (
+                    _safe_round((dm["bal_b"].iloc[-1] - dm["bal_b"].iloc[-6]) / dm["bal_b"].iloc[-6] * 100.0, 2)
+                    if len(dm) >= 6 and dm["bal_b"].iloc[-6] > 0
+                    else None
+                )
                 chips["margin"] = {
                     "date": str(dm["date"].iloc[-1]),
                     "balance_b": bal,
                     "change_1d_b": chg_1d,
                     "change_5d_b": chg_5d,
+                    "change_5d_pct": chg_5d_pct,
                 }
-                # 融資小增屬人氣回溫，大減代表散戶去槓桿恐慌
-                c5 = chg_5d or 0.0
-                s_margin = _clamp(50.0 + c5 / 120.0 * 30.0)
+                # 改用 5 日變動百分比（±5% 對應 ±30 分），不受融資總餘額規模通膨影響
+                if chg_5d_pct is not None:
+                    s_margin = _clamp(50.0 + (chg_5d_pct / 5.0) * 30.0)
+                else:
+                    s_margin = _clamp(50.0 + (chg_5d or 0.0) / 250.0 * 30.0)
                 sub_scores.append((s_margin, 0.20))
 
     # ── 4.4 大盤融資維持率 ──
@@ -772,7 +843,8 @@ def analyze_market_sentiment(save_json: bool = True) -> dict:
             })
 
     if vix.get("value") is not None and (
-        vix["value"] >= 25 or (vix.get("change_pct") is not None and vix["change_pct"] >= 15)
+        vix["value"] >= 25
+        or (vix["value"] >= 18 and vix.get("change_pct") is not None and vix["change_pct"] >= 15)
     ):
         alerts.append({
             "index_name": "VIX 恐慌指數",
@@ -902,13 +974,15 @@ def format_telegram_message(data: dict, session_label: str = "市場情緒與大
                 f"（外資 {inst['today_foreign_b']:+.1f} / 投信 {inst['today_trust_b']:+.1f}）｜5日 {inst['sum5_total_b']:+.1f}億"
             )
         if fut:
+            pct_txt = f"｜年分位 {fut['percentile_1y']:.0f}%" if fut.get("percentile_1y") is not None else ""
             lines.append(
                 f"  • 外資台指期({fut['date']})：淨未平倉 {fut['foreign_net_oi']:+,d} 口"
-                f"（日變動 {fut['daily_change']:+,d}）"
+                f"（日變動 {fut['daily_change']:+,d}{pct_txt}）"
             )
         if margin:
             c1 = f"{margin['change_1d_b']:+.1f}億" if margin.get("change_1d_b") is not None else "N/A"
-            c5 = f"{margin['change_5d_b']:+.1f}億" if margin.get("change_5d_b") is not None else "N/A"
+            c5_pct = f" ({margin['change_5d_pct']:+.2f}%)" if margin.get("change_5d_pct") is not None else ""
+            c5 = f"{margin['change_5d_b']:+.1f}億{c5_pct}" if margin.get("change_5d_b") is not None else "N/A"
             lines.append(f"  • 大盤融資餘額：{margin['balance_b']:,.1f}億（日 {c1}｜5日 {c5}）")
         if maint and maint.get("ratio") is not None:
             lines.append(f"  • 大盤融資維持率：{maint['ratio']}%")

@@ -501,17 +501,24 @@ def render_sentiment_section(sentiment: dict) -> str:
             <div class="mini-sub">外資 {inst.get('today_foreign_b', 0):+.1f} · 投信 {inst.get('today_trust_b', 0):+.1f} ｜ 5日 {s5_tot:+.1f}億</div>
         </div>"""
 
-    # 外資台指期未平倉
+    # 外資台指期未平倉（依近 1 年相對百分位與新常態門檻著色）
     fut = chips.get("futures_oi")
     if fut:
         net_oi = fut.get("foreign_net_oi", 0)
         d_oi = fut.get("daily_change", 0)
-        fut_color = "#3fb950" if net_oi >= 0 else ("#f85149" if net_oi <= -35000 else "#eab308")
+        pct_1y = fut.get("percentile_1y")
+        if (pct_1y is not None and pct_1y <= 20) or net_oi <= -85000:
+            fut_color = "#f85149"
+        elif (pct_1y is not None and pct_1y >= 70) or net_oi >= -40000:
+            fut_color = "#3fb950"
+        else:
+            fut_color = "#eab308"
+        pct_txt = f" · 年分位 {pct_1y:.0f}%" if pct_1y is not None else ""
         detail_cards += f"""
         <div class="sentiment-mini-card">
             <div class="mini-label">外資台指期淨未平倉 ({fut.get('date', '')})</div>
             <div class="mini-val" style="color:{fut_color}">{net_oi:+,d} <span class="mini-unit">口</span></div>
-            <div class="mini-sub">日變動 {d_oi:+,d} 口</div>
+            <div class="mini-sub">日變動 {d_oi:+,d} 口{pct_txt}</div>
         </div>"""
 
     # 大盤融資餘額 / 維持率
@@ -520,9 +527,11 @@ def render_sentiment_section(sentiment: dict) -> str:
     if margin:
         c1 = margin.get("change_1d_b")
         c5 = margin.get("change_5d_b")
+        c5_pct = margin.get("change_5d_pct")
         m_sub = f"日 {c1:+.1f}億" if c1 is not None else ""
         if c5 is not None:
-            m_sub += f" · 5日 {c5:+.1f}億"
+            pct_s = f" ({c5_pct:+.1f}%)" if c5_pct is not None else ""
+            m_sub += f" · 5日 {c5:+.1f}億{pct_s}"
         if maint and maint.get("ratio") is not None:
             m_sub += f" ｜ 維持率 {maint['ratio']}%"
         detail_cards += f"""

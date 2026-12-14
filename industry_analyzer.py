@@ -468,7 +468,7 @@ def analyze_single_stock(stock_id: str, stock_name: str,
                         eps_yoy = round((latest_eps_val - yoy_eps_val) / abs(yoy_eps_val) * 100, 1)
 
         # -- margin data (融資融券) --
-        margin_5d = sr_ratio = None
+        margin_5d = margin_5d_pct = sr_ratio = None
         df_margin = data.get("margin", pd.DataFrame())
         if not df_margin.empty:
             mb_col = next((c for c in ['MarginPurchaseTodayBalance', 'margin_purchase_today_balance']
@@ -478,7 +478,10 @@ def analyze_single_stock(stock_id: str, stock_name: str,
             if mb_col:
                 mb = pd.to_numeric(df_margin[mb_col], errors='coerce').dropna()
                 if len(mb) >= 6:
-                    margin_5d = int(mb.iloc[-1] - mb.iloc[-6])
+                    prev_mb = float(mb.iloc[-6])
+                    margin_5d = int(mb.iloc[-1] - prev_mb)
+                    if prev_mb > 0:
+                        margin_5d_pct = round((float(mb.iloc[-1]) - prev_mb) / prev_mb * 100, 1)
                 if sb_col and not mb.empty and float(mb.iloc[-1]) > 0:
                     sb = pd.to_numeric(df_margin[sb_col], errors='coerce').dropna()
                     if not sb.empty:
@@ -565,13 +568,20 @@ def analyze_single_stock(stock_id: str, stock_name: str,
         if fi_5d > 0 and it_5d > 0:
             score += c_score["institutional"]["all_inst_agree_score"]
 
-        # 【融資融券面】（雙向邏輯）
-        if margin_5d is not None:
-            if margin_5d < c_score["margin"]["margin_drop_threshold"]:
+        # 【融資融券面】（雙向邏輯：優先使用 5日變動百分比，備援使用固定張數）
+        drop_pct_th = c_score["margin"].get("margin_drop_pct_threshold")
+        surge_pct_th = c_score["margin"].get("margin_surge_pct_threshold")
+        if margin_5d_pct is not None and drop_pct_th is not None and surge_pct_th is not None:
+            if margin_5d_pct < drop_pct_th:
                 # ★ 融資縮減：籌碼趨乾淨，正向加分
                 score += c_score["margin"]["margin_drop_score"]
-            elif margin_5d > c_score["margin"].get("margin_surge_threshold", 2000):
+            elif margin_5d_pct > surge_pct_th:
                 # ★ 融資暴增：散戶追高，負向扣分
+                score += c_score["margin"]["margin_surge_score"]
+        elif margin_5d is not None:
+            if margin_5d < c_score["margin"]["margin_drop_threshold"]:
+                score += c_score["margin"]["margin_drop_score"]
+            elif margin_5d > c_score["margin"].get("margin_surge_threshold", 2000):
                 score += c_score["margin"]["margin_surge_score"]
         if sr_ratio is not None and sr_ratio > c_score["margin"]["short_ratio_threshold"]:
             score += c_score["margin"]["short_ratio_score"]
@@ -602,7 +612,7 @@ def analyze_single_stock(stock_id: str, stock_name: str,
 
         score = max(0, min(100, score))
 
-        c_status = CONFIG["status_thresholds"]
+        c_status = effective_config["status_thresholds"]
         status_map = [
             (c_status["strong_bull"], "強勢多頭"), (c_status["bull_bias"], "震盪偏多"),
             (c_status["weak_consolidation"], "弱勢盤整"), (c_status["bear_start"],  "空頭啟動"),
@@ -675,6 +685,7 @@ def analyze_single_stock(stock_id: str, stock_name: str,
             "pb": _r(pb, 2) if pb is not None else None,
             # 融資融券
             "margin_5d": margin_5d,
+            "margin_5d_pct": margin_5d_pct,
             "sr_ratio":  sr_ratio,
             # TDCC 籌碼
             "tdcc_1k_ratio": _r(tdcc_1k_ratio, 2),
@@ -710,6 +721,11 @@ def generate_stock_text(r: dict) -> str:
     if r.get("error"):
         return f"[{sid} {sname}]\n  ⚠️  分析失敗：{r['error']}\n"
 
+    margin_str = "N/A"
+    if r.get("margin_5d") is not None:
+        m_pct = r.get("margin_5d_pct")
+        margin_str = f"{r['margin_5d']} 張 ({m_pct:+.1f}%)" if m_pct is not None else f"{r['margin_5d']} 張"
+
     lines = [
         f"[{sid} {sname}]  評分：{r['score']}/100  格局：{r['status']}",
         f"  ── 技術面 ──",
@@ -724,7 +740,7 @@ def generate_stock_text(r: dict) -> str:
         f"  建議停損：{r['stop_loss'] or 'N/A'}（-{CONFIG['indicators']['stop_loss_atr_multiple']} ATR）",
         f"  ── 法人籌碼 ──",
         f"  外資5日：{r['fi_5d']} 張  投信5日：{r['it_5d']} 張",
-        f"  融資增減：{(str(r['margin_5d'])+' 張') if r.get('margin_5d') is not None else 'N/A'}",
+        f"  融資增減：{margin_str}",
         f"  券資比：{(str(r['sr_ratio'])+'%') if r.get('sr_ratio') is not None else 'N/A'}",
         f"  ── 基本面 ──",
         f"  EPS：{r['eps'] or 'N/A'}  EPS YoY：{(str(r['eps_yoy'])+'%') if r.get('eps_yoy') is not None else 'N/A'}",
@@ -853,6 +869,19 @@ def generate_group_html(group_name: str, results: list) -> str:
         #     holds = "".join([f"<span style='background:#1e293b; color:#94a3b8; padding:2px 8px; border-radius:12px; font-size:0.85em; margin-right:6px;'>{h['name']} <span style='color:#cbd5e1'>{h['weight']}%</span></span>" for h in r["etf_holdings"]])
         #     etf_html = f"<div style='padding: 10px 15px; margin: 10px 15px 0 15px; background: #0f172a; border-radius: 8px; border: 1px solid #1e293b;'>🧩 <b style='color:#94a3b8;'>ETF 前五大成分股：</b><div style='margin-top:8px;'>{holds}</div></div>"
 
+        m_pct = r.get("margin_5d_pct")
+        m_drop_pct = CONFIG["scoring"]["margin"].get("margin_drop_pct_threshold", -5.0)
+        m_surge_pct = CONFIG["scoring"]["margin"].get("margin_surge_pct_threshold", 10.0)
+        if m_pct is not None:
+            margin_color = (
+                "color:#198754;font-weight:600;" if m_pct < m_drop_pct
+                else ("color:#dc3545;font-weight:600;" if m_pct > m_surge_pct else "")
+            )
+            margin_html = f"{r['margin_5d']} 張<br><span style='font-size:0.75em;color:#cfcfcf;'>{m_pct:+.1f}%</span>"
+        else:
+            margin_color = ""
+            margin_html = _na(r.get("margin_5d"), " 張")
+
         rows_html += f"""
         <tr class='data-row' onclick="toggleChart('{sid}')" ontouchend="toggleChart('{sid}')" style='cursor:pointer; -webkit-tap-highlight-color: transparent;'>
           <td style='font-weight:700;'>{medal} {sid} <span style='font-size:.75em;color:#60a5fa;'>▼</span></td>
@@ -875,7 +904,7 @@ def generate_group_html(group_name: str, results: list) -> str:
           <td style='text-align:right;'>{_na(r['pb'])}</td>
           <td style='text-align:right;'>{r['it_5d']} 張</td>
           <td style='text-align:right;'>{r['fi_5d']} 張</td>
-          <td style='text-align:right;{("color:#dc3545;font-weight:600;" if (r.get("margin_5d") or 0) < CONFIG["scoring"]["margin"]["margin_drop_threshold"] else "color:#198754;font-weight:600;" if (r.get("margin_5d") or 0) > 0 else "")}'>{_na(r.get('margin_5d'), ' 張')}</td>
+          <td style='text-align:right;{margin_color}'>{margin_html}</td>
           <td style='text-align:right;{("color:#dc3545;font-weight:600;" if (r.get("sr_ratio") or 0) > CONFIG["scoring"]["margin"]["short_ratio_threshold"] else "")}'>{_na(r.get('sr_ratio'), '%')}</td>
           <td style='text-align:right;{("color:#198754;font-weight:700;" if (r.get("tdcc_1k_ratio") or 0) >= CONFIG["scoring"]["chip"]["tdcc_high_threshold"] else "color:#dc3545;font-weight:700;" if (r.get("tdcc_1k_ratio") or 0) < CONFIG["scoring"]["chip"]["tdcc_low_threshold"] else "")}'>{tdcc_1k_html}</td>
         </tr>
