@@ -15,6 +15,7 @@ from FinMind.data import DataLoader
 # import re
 
 from industry_groups import INDUSTRY_GROUPS
+from technical_indicators import compute_technical_indicators, extract_ta_summary
 
 # ============================================================
 # 1. 環境初始化
@@ -372,40 +373,14 @@ def analyze_single_stock(stock_id: str, stock_name: str,
             result["error"] = "股價資料不足（< 30 筆）"
             return result
 
-        # 移動平均 & 布林
-        dp['MA5']      = dp['Close'].rolling(5).mean()
-        dp['MA10']     = dp['Close'].rolling(10).mean()
-        dp['MA20']     = dp['Close'].rolling(20).mean()
-        dp['MA60']     = dp['Close'].rolling(60).mean()
-        dp['STD20']    = dp['Close'].rolling(20).std()
-        dp['BB_Upper'] = dp['MA20'] + 2 * dp['STD20']
-        dp['BB_Lower'] = dp['MA20'] - 2 * dp['STD20']
+        # 使用共用技術分析引擎計算均線、布林通道 (%B/壓縮)、ATR、RSI、MACD、KD(9,3,3)、支撐壓力與頂底背離
+        dp = compute_technical_indicators(dp)
+        ta_sum = extract_ta_summary(dp, name=stock_name, symbol=stock_id, include_chart_history=False)
 
-        # ATR
-        dp['H-L']   = dp['High'] - dp['Low']
-        dp['H-PC']  = abs(dp['High'] - dp['Close'].shift(1))
-        dp['L-PC']  = abs(dp['Low']  - dp['Close'].shift(1))
-        dp['TR']    = dp[['H-L', 'H-PC', 'L-PC']].max(axis=1)
-        dp['ATR14'] = dp['TR'].rolling(14).mean()
-
-        # RSI
-        delta = dp['Close'].diff()
-        gain  = delta.where(delta > 0, 0).ewm(alpha=1/14, adjust=False).mean()
-        loss  = (-delta.where(delta < 0, 0)).ewm(alpha=1/14, adjust=False).mean()
-        dp['RSI14'] = 100 - (100 / (1 + gain / loss.replace(0, np.nan)))
-
-        # MACD
-        dp['EMA12']       = dp['Close'].ewm(span=12, adjust=False).mean()
-        dp['EMA26']       = dp['Close'].ewm(span=26, adjust=False).mean()
-        dp['MACD']        = dp['EMA12'] - dp['EMA26']
-        dp['MACD_Signal'] = dp['MACD'].ewm(span=9, adjust=False).mean()
-        dp['MACD_Hist']   = dp['MACD'] - dp['MACD_Signal']
-
-        # 支撐/壓力
-        local_max   = argrelextrema(dp['High'].values, np.greater_equal, order=15)[0]
-        local_min   = argrelextrema(dp['Low'].values,  np.less_equal,    order=15)[0]
-        resistances = dp['High'].iloc[local_max].tail(2).values
-        supports    = dp['Low'].iloc[local_min].tail(2).values
+        # 支撐/壓力（優先採用最近上方壓力與下方支撐）
+        sr_info = ta_sum.get("support_resistance", {})
+        res_nearest = sr_info.get("resistance")
+        sup_nearest = sr_info.get("support")
 
         # 短期動能漲幅 (5日與20日)
         dp['Momentum_5d']  = dp['Close'].pct_change(periods=5) * 100
@@ -661,11 +636,20 @@ def analyze_single_stock(stock_id: str, stock_name: str,
             "bb_upper":       _r(last['BB_Upper']),
             "bb_lower":       _r(last['BB_Lower']),
             "volume_ratio":   _r(last['Volume'] / v5_mean, 2) if v5_mean > 0 else None,
-            "resistance":     _r(resistances[-1]) if len(resistances) > 0 else None,
-            "support":        _r(supports[-1])    if len(supports)    > 0 else None,
+            "resistance":     res_nearest,
+            "support":        sup_nearest,
             "stop_loss":      _r(float(last['Close']) - effective_config["indicators"]["stop_loss_atr_multiple"] * float(last['ATR14']))
                                if _r(last['ATR14']) else None,
             "macd_cross":     bool(last['MACD_Hist'] > 0 and dp['MACD_Hist'].iloc[-2] <= 0),
+            "k9":             ta_sum["kd"]["k"],
+            "d9":             ta_sum["kd"]["d"],
+            "kd_cross":       ta_sum["kd"]["cross"],
+            "kd_zone":        ta_sum["kd"]["zone"],
+            "bb_pct_b":       ta_sum["bollinger"]["pct_b"],
+            "bb_width":       ta_sum["bollinger"]["bandwidth"],
+            "bb_squeeze":     ta_sum["bollinger"]["squeeze"],
+            "bb_status":      ta_sum["bollinger"]["status"],
+            "divergences":    ta_sum["divergences"],
             "price_is_new_high": price_is_new_high,          # ★ N日新高
             "momentum_5d":    _r(last['Momentum_5d'], 1),
             "momentum_20d":   _r(last['Momentum_20d'], 1),
@@ -726,16 +710,27 @@ def generate_stock_text(r: dict) -> str:
         m_pct = r.get("margin_5d_pct")
         margin_str = f"{r['margin_5d']} 張 ({m_pct:+.1f}%)" if m_pct is not None else f"{r['margin_5d']} 張"
 
+    kd_txt = "N/A"
+    if r.get("k9") is not None and r.get("d9") is not None:
+        kd_cross_str = " 🔔金叉" if r.get("kd_cross") == "golden" else (" ⚠️死叉" if r.get("kd_cross") == "death" else "")
+        kd_txt = f"K {r['k9']} / D {r['d9']}（{r.get('kd_zone', '')}）{kd_cross_str}"
+    bb_extra = f" ｜ {r.get('bb_status', '')}" if r.get("bb_status") else ""
+    if r.get("bb_pct_b") is not None:
+        bb_extra += f" (%B={r['bb_pct_b']})"
+    div_list = r.get("divergences") or []
+    div_txt = "；".join(f"{d['title']}({d['detail']})" for d in div_list) if div_list else "無"
+
     lines = [
         f"[{sid} {sname}]  評分：{r['score']}/100  格局：{r['status']}",
         f"  ── 技術面 ──",
         f"  收盤價：{r['close']}  MA20：{r['ma20']}  MA60：{r['ma60']}",
-        f"  RSI14：{_rsi_label(r['rsi14'])}",
+        f"  RSI14：{_rsi_label(r['rsi14'])}  KD(9,3,3)：{kd_txt}",
         f"  MACD：{'🔔 黃金交叉翻多' if r.get('macd_cross') else str(r['macd_hist'])}",
         f"  量比（vs 5MA）：{r['volume_ratio']}x"
         + ("  📈 股價創60日新高" if r.get('price_is_new_high') else ""),
         f"  近期動能：5日漲幅 {r.get('momentum_5d', 'N/A')}% ｜ 20日漲幅 {r.get('momentum_20d', 'N/A')}%",
-        f"  布林通道：上軌 {r['bb_upper']}  下軌 {r['bb_lower']}",
+        f"  布林通道：上軌 {r['bb_upper']}  下軌 {r['bb_lower']}{bb_extra}",
+        f"  背離偵測：{div_txt}",
         f"  近期壓力：{r['resistance'] or 'N/A'}  近期支撐：{r['support'] or 'N/A'}",
         f"  建議停損：{r['stop_loss'] or 'N/A'}（-{CONFIG['indicators']['stop_loss_atr_multiple']} ATR）",
         f"  ── 法人籌碼 ──",
@@ -847,7 +842,7 @@ def generate_group_html(group_name: str, results: list) -> str:
         if r.get("error"):
             rows_html += (
                 f"<tr><td><b>{sid}</b></td><td>{sname}</td>"
-                f"<td colspan='22' style='color:#dc3545;'>⚠️ {r['error']}</td></tr>\n"
+                f"<td colspan='23' style='color:#dc3545;'>⚠️ {r['error']}</td></tr>\n"
             )
             continue
 
@@ -882,6 +877,21 @@ def generate_group_html(group_name: str, results: list) -> str:
             margin_color = ""
             margin_html = _na(r.get("margin_5d"), " 張")
 
+        k_v, d_v = r.get("k9"), r.get("d9")
+        if k_v is not None and d_v is not None:
+            kd_color = "color:#198754;font-weight:600;" if k_v >= d_v else "color:#dc3545;font-weight:600;"
+            kd_badge = "🔔" if r.get("kd_cross") == "golden" else ("⚠️" if r.get("kd_cross") == "death" else "")
+            kd_html = f"<span style='{kd_color}'>{kd_badge}{k_v:.0f}/{d_v:.0f}</span><br><span style='font-size:0.75em;color:#cfcfcf;'>{r.get('kd_zone', '')}</span>"
+        else:
+            kd_html = "<span style='color:#aaa'>—</span>"
+
+        bb_st = r.get("bb_status") or "—"
+        div_tags = "".join(
+            f"<div style='font-size:0.75em;font-weight:600;color:{('#34d399' if d['direction'] == 'bull' else '#f87171')};'>⚡{d['indicator']}{'底背離' if d['direction'] == 'bull' else '頂背離'}</div>"
+            for d in (r.get("divergences") or [])[:2]
+        )
+        bb_div_html = f"{bb_st}{div_tags}"
+
         rows_html += f"""
         <tr class='data-row' onclick="toggleChart('{sid}')" ontouchend="toggleChart('{sid}')" style='cursor:pointer; -webkit-tap-highlight-color: transparent;'>
           <td style='font-weight:700;'>{medal} {sid} <span style='font-size:.75em;color:#60a5fa;'>▼</span></td>
@@ -892,7 +902,9 @@ def generate_group_html(group_name: str, results: list) -> str:
           <td style='text-align:right;'>{_na(r['ma20'])}</td>
           <td style='text-align:right;'>{_na(r['ma60'])}</td>
           <td style='text-align:right;{_rsi_color(r["rsi14"])}'>{_na(r['rsi14'])}</td>
+          <td style='text-align:right;'>{kd_html}</td>
           <td style='text-align:right;'>{macd_str}</td>
+          <td style='text-align:left;'>{bb_div_html}</td>
           <td style='text-align:right;'>{vr_str}</td>
           <td style='text-align:right;{_yoy_color(r.get("momentum_5d"))}'>{_na(r.get("momentum_5d"), '%')}</td>
           <td style='text-align:right;{_yoy_color(r.get("momentum_20d"))}'>{_na(r.get("momentum_20d"), '%')}</td>
@@ -909,7 +921,7 @@ def generate_group_html(group_name: str, results: list) -> str:
           <td style='text-align:right;{("color:#198754;font-weight:700;" if (r.get("tdcc_1k_ratio") or 0) >= CONFIG["scoring"]["chip"]["tdcc_high_threshold"] else "color:#dc3545;font-weight:700;" if (r.get("tdcc_1k_ratio") or 0) < CONFIG["scoring"]["chip"]["tdcc_low_threshold"] else "")}'>{tdcc_1k_html}</td>
         </tr>
         <tr id='{chart_row_id}' style='display:none;'>
-          <td colspan='21' style='padding:0;background:#131722;'>
+          <td colspan='25' style='padding:0;background:#131722;'>
             {etf_html}
             <div id='{chart_div_id}' style='height:480px;'></div>
           </td>
@@ -1045,7 +1057,7 @@ def generate_group_html(group_name: str, results: list) -> str:
   <th>代號</th><th>名稱</th>
   <th>評分</th><th>格局</th>
   <th>收盤</th><th>MA20</th><th>MA60</th>
-  <th>RSI</th><th>MACD</th><th>量比</th>
+  <th>RSI</th><th>KD(9,3,3)</th><th>MACD</th><th>布林 / 背離</th><th>量比</th>
   <th>5日動能</th><th>20日動能</th>
   <th>營收YoY</th><th>EPS</th><th>毛利率</th><th>營益率</th>
   <th>P/E</th><th>P/B</th><th>投信5日</th><th>外資5日</th><th>融資增減</th><th>券資比</th><th>千張大戶</th>

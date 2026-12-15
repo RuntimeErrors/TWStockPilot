@@ -30,6 +30,8 @@ import numpy as np
 import pandas as pd
 import requests
 
+from technical_indicators import compute_technical_indicators, extract_ta_summary
+
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
@@ -201,14 +203,8 @@ def analyze_index_trend(idx_meta: dict) -> dict:
             "signals": [],
         }
 
-    for w in MA_WINDOWS:
-        df[f"MA{w}"] = df["Close"].rolling(w).mean()
-
-    # RSI14 (Wilder's EMA)
-    delta = df["Close"].diff()
-    gain = delta.where(delta > 0, 0.0).ewm(alpha=1 / 14, adjust=False).mean()
-    loss = (-delta.where(delta < 0, 0.0)).ewm(alpha=1 / 14, adjust=False).mean()
-    df["RSI14"] = 100.0 - (100.0 / (1.0 + gain / loss.replace(0, np.nan)))
+    df = compute_technical_indicators(df)
+    ta_summary = extract_ta_summary(df, name=name, symbol=symbol, include_chart_history=True, chart_bars=180)
 
     curr = df.iloc[-1]
     prev = df.iloc[-2]
@@ -351,6 +347,10 @@ def analyze_index_trend(idx_meta: dict) -> dict:
 
     tech_score = _safe_round(_clamp(ma_ratio_score + align_score + rsi_score), 1)
 
+    # 合併高價值技術指標訊號（背離、MACD金死叉、KD高低檔交叉、布林壓縮/破下軌）
+    ta_signals = ta_summary.get("ta_signals", [])
+    all_signals = signals + ta_signals
+
     return {
         "symbol": symbol,
         "name": name,
@@ -366,7 +366,16 @@ def analyze_index_trend(idx_meta: dict) -> dict:
         "total_ma_count": valid_ma_count,
         "trend_status": trend_status,
         "tech_score": tech_score,
-        "signals": signals,
+        "ta": {
+            "macd": ta_summary["macd"],
+            "kd": ta_summary["kd"],
+            "bollinger": ta_summary["bollinger"],
+            "volume": ta_summary["volume"],
+            "support_resistance": ta_summary["support_resistance"],
+            "divergences": ta_summary["divergences"],
+        },
+        "price_history": ta_summary["price_history"],
+        "signals": all_signals,
         "error": None,
     }
 
@@ -949,6 +958,28 @@ def format_telegram_message(data: dict, session_label: str = "市場情緒與大
             f"  • {idx['name']} {idx['close']:,.1f} ({sign}{idx['change_pct']:.2f}%) "
             f"[{m20_tag} {m60_tag} {m240_tag}] {idx['trend_status']}"
         )
+
+    # 焦點技術面摘要（台股加權、台股櫃買、費半的 MACD / KD / 布林 / 支撐壓力）
+    ta_lines = []
+    for idx in data.get("indices", []):
+        if idx.get("error") or idx.get("symbol") not in ("^TWII", "^TWOII", "^SOX"):
+            continue
+        ta = idx.get("ta", {})
+        macd = ta.get("macd", {})
+        kd = ta.get("kd", {})
+        bb = ta.get("bollinger", {})
+        sr = ta.get("support_resistance", {})
+        k_s = f"K{kd['k']:.0f}/D{kd['d']:.0f}" if kd.get("k") is not None and kd.get("d") is not None else "—"
+        sup_s = f"{sr['support']:,.0f}" if sr.get("support") else "—"
+        res_s = f"{sr['resistance']:,.0f}" if sr.get("resistance") else "—"
+        ta_lines.append(
+            f"  • {idx['name']}：MACD {macd.get('status', '—')}｜KD {k_s}({kd.get('zone', '—')})"
+            f"｜布林 {bb.get('status', '—')}｜撐 {sup_s} / 壓 {res_s}"
+        )
+    if ta_lines:
+        lines.append("")
+        lines.append("📐 關鍵大盤技術分析：")
+        lines.extend(ta_lines)
 
     # 全球情緒細項
     lines.append("")

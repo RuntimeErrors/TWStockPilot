@@ -1,6 +1,7 @@
 import os
 import glob
 import re
+import shutil
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 import requests
@@ -400,14 +401,16 @@ def render_sentiment_section(sentiment: dict) -> str:
             ✅ 目前無重大均線突破／跌破或極端情緒警報，大盤依既有趨勢運行。
         </div>"""
 
-    # 2) 大盤均線趨勢總覽表
+    # 2) 大盤均線與技術分析總覽表（點擊展開互動式 K 線圖）
     ma_rows = ""
-    for idx in indices:
+    index_chart_data: dict = {}
+    for idx_i, idx in enumerate(indices):
+        chart_key = f"idx_{idx_i}"
         if idx.get("error"):
             ma_rows += f"""
             <tr>
                 <td><strong>{idx.get('name', '')}</strong><div class="sym-sub">{idx.get('symbol', '')}</div></td>
-                <td colspan="9" style="color:#8b949e;">暫無資料（{idx.get('error')}）</td>
+                <td colspan="13" style="color:#8b949e;">暫無資料（{idx.get('error')}）</td>
             </tr>"""
             continue
 
@@ -438,6 +441,40 @@ def render_sentiment_section(sentiment: dict) -> str:
                 b_txt = f"{bias:+.1f}%" if bias is not None else ""
                 ma_cells += f"<td class='num-cell'><span class='{c_cls}'>{dot} {val:,.0f}</span><div class='bias-sub'>{b_txt}</div></td>"
 
+        # 技術指標細項（MACD / KD / 布林 / 支撐壓力 / 量價 / 背離）
+        ta = idx.get("ta", {})
+        macd = ta.get("macd", {})
+        kd = ta.get("kd", {})
+        bb = ta.get("bollinger", {})
+        vol = ta.get("volume", {})
+        sr = ta.get("support_resistance", {})
+        divs = ta.get("divergences", [])
+
+        macd_hist = macd.get("hist")
+        macd_status = macd.get("status", "—")
+        macd_cls = "ma-above" if (macd_hist is not None and macd_hist > 0) else ("ma-below" if (macd_hist is not None and macd_hist < 0) else "muted")
+        macd_sub = f"{macd_hist:+.1f}" if macd_hist is not None else "—"
+        macd_cell = f"<td class='num-cell'><span class='{macd_cls}'>{macd_status}</span><div class='bias-sub'>{macd_sub}</div></td>"
+
+        k_v, d_v = kd.get("k"), kd.get("d")
+        if k_v is not None and d_v is not None:
+            kd_cls = "ma-above" if k_v >= d_v else "ma-below"
+            kd_cell = f"<td class='num-cell'><span class='{kd_cls}'>{k_v:.0f}/{d_v:.0f}</span><div class='bias-sub'>{kd.get('zone', '')}</div></td>"
+        else:
+            kd_cell = "<td class='num-cell muted'>—</td>"
+
+        pct_b = bb.get("pct_b")
+        bb_status = bb.get("status", "—")
+        bb_cls = "ma-above" if (pct_b is not None and pct_b >= 0.7) else ("ma-below" if (pct_b is not None and pct_b <= 0.3) else "")
+        bb_sub = f"%B {pct_b:.2f}" if pct_b is not None else "—"
+        bb_cell = f"<td class='num-cell'><span class='{bb_cls}'>{bb_status}</span><div class='bias-sub'>{bb_sub}</div></td>"
+
+        sup_v, res_v = sr.get("support"), sr.get("resistance")
+        sup_d, res_d = sr.get("support_dist_pct"), sr.get("resistance_dist_pct")
+        sup_txt = f"撐 {sup_v:,.0f} (-{sup_d:.1f}%)" if sup_v and sup_d is not None else (f"撐 {sup_v:,.0f}" if sup_v else "撐 —")
+        res_txt = f"壓 {res_v:,.0f} (+{res_d:.1f}%)" if res_v and res_d is not None else (f"壓 {res_v:,.0f}" if res_v else "壓 —")
+        sr_cell = f"<td class='num-cell'><div class='ma-below' style='font-size:0.78rem;'>{res_txt}</div><div class='ma-above' style='font-size:0.78rem;'>{sup_txt}</div></td>"
+
         idx_sigs = idx.get("signals", [])
         if idx_sigs:
             sig_badges = "".join(
@@ -450,9 +487,23 @@ def render_sentiment_section(sentiment: dict) -> str:
         rsi_val = idx.get("rsi14")
         rsi_str = f"{rsi_val:.1f}" if rsi_val is not None else "—"
 
+        # 展開抽屜中的技術明細與背離標籤
+        div_html = "".join(
+            f"<span class='sig-chip {'sig-bear' if d['direction'] == 'bear' else 'sig-bull'}'>⚡ {d['title']}：{d['detail']}</span>"
+            for d in divs
+        )
+        vol_txt = f"{vol['ratio_5d']:.2f}x ({vol.get('status', '')})" if vol.get("ratio_5d") is not None else vol.get("status", "—")
+        bw_txt = f"{bb['bandwidth']:.1f}%" if bb.get("bandwidth") is not None else "—"
+        bb_range_txt = f"{bb['lower']:,.0f} ~ {bb['upper']:,.0f}" if bb.get("lower") and bb.get("upper") else "—"
+        dif_txt = f"DIF {macd['dif']:+.1f} / DEA {macd['dea']:+.1f}" if macd.get("dif") is not None and macd.get("dea") is not None else "—"
+
+        hist_list = idx.get("price_history", [])
+        if hist_list:
+            index_chart_data[chart_key] = {"name": idx["name"], "symbol": idx["symbol"], "history": hist_list}
+
         ma_rows += f"""
-        <tr>
-            <td><strong>{idx['name']}</strong><div class="sym-sub">{idx['symbol']}</div></td>
+        <tr class="idx-clickable" onclick="toggleIndexChart('{chart_key}')">
+            <td><strong>{idx['name']}</strong> <span class="expand-arrow" id="arrow-{chart_key}">▼</span><div class="sym-sub">{idx['symbol']}</div></td>
             <td class="num-cell">
                 <strong>{idx['close']:,.2f}</strong>
                 <div style="color:{chg_color};font-size:0.78rem;font-weight:600;">{chg_sign}{chg_pct:.2f}%</div>
@@ -460,7 +511,23 @@ def render_sentiment_section(sentiment: dict) -> str:
             <td><span class="trend-badge {trend_cls}">{trend_txt}</span></td>
             {ma_cells}
             <td class="num-cell">{rsi_str}</td>
+            {macd_cell}
+            {kd_cell}
+            {bb_cell}
+            {sr_cell}
             <td>{sig_badges}</td>
+        </tr>
+        <tr id="chart-row-{chart_key}" class="chart-drawer-row" style="display:none;">
+            <td colspan="14" style="padding:0;background:#0d1117;">
+                <div class="ta-drawer-bar">
+                    <span><b>MACD</b>：{dif_txt}（{macd_status}）</span>
+                    <span><b>KD(9,3,3)</b>：{f'K {k_v:.1f} / D {d_v:.1f}' if k_v is not None and d_v is not None else '—'}（{kd.get('zone', '—')}）</span>
+                    <span><b>布林通道</b>：{bb_range_txt}｜帶寬 {bw_txt}</span>
+                    <span><b>量比(5MA)</b>：{vol_txt}</span>
+                    {f"<div class='ta-div-row'>{div_html}</div>" if div_html else ""}
+                </div>
+                <div id="chart-box-{chart_key}" class="idx-chart-box"></div>
+            </td>
         </tr>"""
 
     # 3) 情緒細項與台股籌碼卡片
@@ -581,6 +648,7 @@ def render_sentiment_section(sentiment: dict) -> str:
             {detail_cards}
         </div>
 
+        <div class="ma-table-hint">💡 點擊下方任一指數列，即可展開互動式 K 線圖（疊加 MA5～MA240、布林通道、成交量與技術分析明細）</div>
         <div class="ma-table-wrap">
             <table class="ma-table">
                 <thead>
@@ -594,7 +662,11 @@ def render_sentiment_section(sentiment: dict) -> str:
                         <th class="num-cell">半年線 MA120</th>
                         <th class="num-cell">年線 MA240</th>
                         <th class="num-cell">RSI14</th>
-                        <th>今日突破／跌破</th>
+                        <th class="num-cell">MACD</th>
+                        <th class="num-cell">KD(9,3,3)</th>
+                        <th class="num-cell">布林通道</th>
+                        <th class="num-cell">波段壓／撐</th>
+                        <th>今日訊號</th>
                     </tr>
                 </thead>
                 <tbody>
@@ -602,6 +674,9 @@ def render_sentiment_section(sentiment: dict) -> str:
                 </tbody>
             </table>
         </div>
+        <script>
+        window.__INDEX_CHART_DATA__ = {json.dumps(index_chart_data, ensure_ascii=False)};
+        </script>
     """
 
 
@@ -683,6 +758,7 @@ def generate_html():
     <title>TWStockPilot — 全球局勢儀表板</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap" rel="stylesheet">
+    <script src="lightweight-charts.standalone.production.js"></script>
     <style>
         *, *::before, *::after {{ box-sizing: border-box; margin: 0; padding: 0; }}
         body {{
@@ -987,6 +1063,24 @@ def generate_html():
         }}
         .sig-bull {{ background: rgba(63, 185, 80, 0.18); color: #3fb950; }}
         .sig-bear {{ background: rgba(248, 81, 73, 0.18); color: #f85149; }}
+        .ma-table-hint {{ font-size: 0.82rem; color: #8b949e; margin-bottom: 0.5rem; }}
+        .idx-clickable {{ cursor: pointer; -webkit-tap-highlight-color: transparent; }}
+        .idx-clickable:hover {{ background: rgba(96, 165, 250, 0.1) !important; }}
+        .expand-arrow {{ font-size: 0.72rem; color: #60a5fa; margin-left: 3px; display: inline-block; transition: transform 0.2s; }}
+        .expand-arrow.open {{ transform: rotate(180deg); }}
+        .ta-drawer-bar {{
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.6rem 1.4rem;
+            padding: 0.85rem 1.1rem;
+            background: #161b22;
+            border-bottom: 1px solid #21262d;
+            font-size: 0.82rem;
+            color: #c9d1d9;
+            white-space: normal;
+        }}
+        .ta-div-row {{ width: 100%; display: flex; flex-wrap: wrap; gap: 0.4rem; margin-top: 0.25rem; }}
+        .idx-chart-box {{ width: 100%; height: 380px; position: relative; background: #131722; }}
         
         footer {{
             text-align: center;
@@ -1100,6 +1194,132 @@ def generate_html():
             }}
         }}, 5 * 60 * 1000); // 5 minutes
     }}
+
+    // ── 大盤互動式 K 線圖（Lightweight Charts）──
+    const _idxRendered = new Set();
+    const _idxCharts = {{}};
+
+    function toggleIndexChart(key) {{
+        const row = document.getElementById('chart-row-' + key);
+        if (!row) return;
+        const arrow = document.getElementById('arrow-' + key);
+        const visible = row.style.display !== 'none';
+        row.style.display = visible ? 'none' : 'table-row';
+        if (arrow) arrow.classList.toggle('open', !visible);
+
+        if (!visible) {{
+            if (!_idxRendered.has(key)) {{
+                _idxRendered.add(key);
+                setTimeout(() => renderIndexChart(key), 40);
+            }} else if (_idxCharts[key]) {{
+                const box = document.getElementById('chart-box-' + key);
+                if (box && box.clientWidth > 0) {{
+                    _idxCharts[key].applyOptions({{ width: box.clientWidth }});
+                    _idxCharts[key].timeScale().fitContent();
+                }}
+            }}
+        }}
+    }}
+
+    function renderIndexChart(key) {{
+        const store = window.__INDEX_CHART_DATA__ || {{}};
+        const entry = store[key];
+        const container = document.getElementById('chart-box-' + key);
+        if (!entry || !entry.history || !entry.history.length || !container) return;
+        if (typeof LightweightCharts === 'undefined') {{
+            container.innerHTML = '<div style="padding:2rem;text-align:center;color:#f85149;">⚠️ 無法載入 Lightweight Charts 圖表元件</div>';
+            return;
+        }}
+
+        const data = entry.history;
+        container.innerHTML = '';
+        const chartHeight = window.innerWidth < 768 ? 300 : 380;
+        container.style.height = chartHeight + 'px';
+        const initWidth = container.clientWidth || container.parentElement.clientWidth || 720;
+
+        const chart = LightweightCharts.createChart(container, {{
+            width: initWidth,
+            height: chartHeight,
+            layout: {{ background: {{ type: 'solid', color: '#131722' }}, textColor: '#9ca3af' }},
+            grid: {{ vertLines: {{ color: '#1e2130' }}, horzLines: {{ color: '#1e2130' }} }},
+            crosshair: {{ mode: LightweightCharts.CrosshairMode.Normal }},
+            handleScroll: {{ mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: false }},
+            handleScale: {{ axisPressedMouseMove: true, mouseWheel: true, pinch: true }},
+            timeScale: {{ borderColor: '#2d3250', timeVisible: true }},
+        }});
+        _idxCharts[key] = chart;
+
+        const candleSeries = chart.addSeries(LightweightCharts.CandlestickSeries, {{
+            upColor: '#ef5350', downColor: '#26a69a',
+            borderVisible: false, wickUpColor: '#ef5350', wickDownColor: '#26a69a',
+        }});
+        candleSeries.setData(data.map(d => ({{
+            time: d.date, open: d.open, high: d.high, low: d.low, close: d.close
+        }})));
+
+        const hasVol = data.some(d => d.volume && d.volume > 0);
+        if (hasVol) {{
+            const volSeries = chart.addSeries(LightweightCharts.HistogramSeries, {{
+                color: '#26a69a', priceFormat: {{ type: 'volume' }}, priceScaleId: '',
+                scaleMargins: {{ top: 0.82, bottom: 0 }},
+            }});
+            volSeries.setData(data.map(d => ({{
+                time: d.date, value: d.volume || 0,
+                color: d.close >= d.open ? 'rgba(239,83,80,0.35)' : 'rgba(38,166,154,0.35)'
+            }})));
+        }}
+
+        const addLine = (field, color, lineWidth, lineStyle, title) => {{
+            const s = chart.addSeries(LightweightCharts.LineSeries, {{
+                color, lineWidth, lineStyle, title,
+                crosshairMarkerVisible: false, lastValueVisible: false, priceLineVisible: false,
+            }});
+            const pts = data.filter(d => d[field] !== null && d[field] !== undefined).map(d => ({{
+                time: d.date, value: d[field]
+            }}));
+            if (pts.length) s.setData(pts);
+        }};
+
+        addLine('ma5', '#f59e0b', 1, LightweightCharts.LineStyle.Solid, 'MA5');
+        addLine('ma20', '#34d399', 1.5, LightweightCharts.LineStyle.Solid, 'MA20');
+        addLine('ma60', '#60a5fa', 1.5, LightweightCharts.LineStyle.Solid, 'MA60');
+        addLine('ma120', '#f472b6', 1.5, LightweightCharts.LineStyle.Dashed, 'MA120');
+        addLine('ma240', '#fb923c', 1.8, LightweightCharts.LineStyle.Solid, 'MA240');
+        addLine('bb_upper', '#a78bfa', 1, LightweightCharts.LineStyle.Dotted, 'BB+');
+        addLine('bb_lower', '#a78bfa', 1, LightweightCharts.LineStyle.Dotted, 'BB-');
+
+        const legend = document.createElement('div');
+        Object.assign(legend.style, {{
+            position: 'absolute', left: '12px', top: '10px', zIndex: 2,
+            fontSize: '12px', fontFamily: 'monospace', color: '#e6edf3', pointerEvents: 'none',
+            background: 'rgba(13,17,23,0.65)', padding: '4px 8px', borderRadius: '6px'
+        }});
+        legend.innerHTML = `<b>${{entry.name}} (${{entry.symbol}})</b> · <span style="color:#f59e0b">MA5</span> <span style="color:#34d399">MA20</span> <span style="color:#60a5fa">MA60</span> <span style="color:#f472b6">MA120</span> <span style="color:#fb923c">MA240</span> <span style="color:#a78bfa">BB</span>`;
+        container.appendChild(legend);
+
+        chart.subscribeCrosshairMove((param) => {{
+            if (!param.time || param.point.x < 0 || param.point.x > container.clientWidth) return;
+            const cInfo = param.seriesData.get(candleSeries);
+            if (!cInfo) return;
+            const node = data.find(d => d.date === param.time) || {{}};
+            legend.innerHTML = `
+                <b>${{entry.name}}</b> ${{param.time}} · O:${{cInfo.open}} H:${{cInfo.high}} L:${{cInfo.low}} C:${{cInfo.close}}<br>
+                <span style="color:#f59e0b">MA5:${{node.ma5 ?? '-'}}</span> |
+                <span style="color:#34d399">MA20:${{node.ma20 ?? '-'}}</span> |
+                <span style="color:#60a5fa">MA60:${{node.ma60 ?? '-'}}</span> |
+                <span style="color:#f472b6">MA120:${{node.ma120 ?? '-'}}</span> |
+                <span style="color:#fb923c">MA240:${{node.ma240 ?? '-'}}</span>
+            `;
+        }});
+
+        new ResizeObserver(entries => {{
+            if (entries[0] && entries[0].contentRect.width > 0) {{
+                chart.applyOptions({{ width: entries[0].contentRect.width }});
+            }}
+        }}).observe(container);
+
+        chart.timeScale().fitContent();
+    }}
     </script>
     <main>
         {sentiment_html}
@@ -1120,6 +1340,14 @@ def generate_html():
 </body>
 </html>"""
     
+    # 複製本地 Lightweight Charts JS 到 reports/ 供 index.html 載入（支援離線與 GitHub Pages）
+    lw_src = Path(__file__).parent / "lightweight-charts.standalone.production.js"
+    if lw_src.exists():
+        try:
+            shutil.copy2(lw_src, report_dir / lw_src.name)
+        except Exception as e:
+            print(f"⚠️ 複製 Lightweight Charts JS 失敗: {e}")
+
     (report_dir / "index.html").write_text(html_template, encoding="utf-8")
     print(f"✅ index.html generated successfully with dashboard and {len(items)} reports.")
 
