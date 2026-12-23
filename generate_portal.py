@@ -617,10 +617,11 @@ def render_sentiment_section(sentiment: dict) -> str:
             <div class="sentiment-gauge-card">
                 <div class="gauge-top">
                     <span class="gauge-emoji">{emoji}</span>
-                    <div>
+                    <div style="flex:1;">
                         <div class="gauge-label">綜合市場情緒評分</div>
                         <div class="gauge-score" style="color:{color}">{score:.1f} <span class="gauge-level">{level}</span></div>
                     </div>
+                    <button type="button" class="gauge-bt-link" onclick="switchPortalTab('accuracy')">🎯 近一年準確度 →</button>
                 </div>
                 <div class="gauge-bar-wrap">
                     <div class="gauge-bar">
@@ -692,12 +693,1093 @@ def classify_color_for_score(val: float) -> str:
     return "#10b981"
 
 
+def load_or_compute_sentiment_backtest():
+    """優先讀取 6 小時內剛產出的 reports/sentiment_backtest.json，否則即時執行近一年回測。"""
+    bt_path = report_dir / "sentiment_backtest.json"
+    if bt_path.exists():
+        try:
+            data = json.loads(bt_path.read_text(encoding="utf-8"))
+            updated_iso = data.get("updated_iso")
+            if updated_iso:
+                dt = datetime.fromisoformat(updated_iso)
+                age_sec = (datetime.now(TW_TZ) - dt).total_seconds()
+                if 0 <= age_sec <= 21600 and data.get("benchmarks"):
+                    return data
+        except Exception as e:
+            print(f"⚠️ 讀取既有 sentiment_backtest.json 失敗: {e}")
+
+    try:
+        from sentiment_backtest import run_sentiment_backtest
+        return run_sentiment_backtest(save_json=True)
+    except Exception as e:
+        print(f"⚠️ 執行近一年情緒準確度回測失敗: {e}")
+        return None
+
+
+def render_accuracy_tab(backtest: dict) -> str:
+    """渲染『🎯 情緒準確度回測（近一年）』分頁骨架並內嵌回測 JSON。"""
+    if not backtest or not backtest.get("benchmarks"):
+        return """
+        <div class="bt-empty">
+            <div style="font-size:2.2rem;margin-bottom:0.6rem;">📉</div>
+            <div style="font-size:1.05rem;font-weight:700;color:#f0f6fc;margin-bottom:0.4rem;">暫無近一年情緒準確度回測資料</div>
+            <div style="color:#8b949e;font-size:0.88rem;">請執行 <code>python sentiment_backtest.py</code> 或 <code>python market_sentiment.py</code> 後重新產生儀表板。</div>
+        </div>
+        """
+
+    bt_json = json.dumps(backtest, ensure_ascii=False).replace("</", "<\\/")
+    return f"""
+        <div id="bt-root">
+            <div class="bt-toolbar">
+                <div class="bt-toolbar-left">
+                    <div class="bt-title">🎯 情緒指標近一年準確度驗證</div>
+                    <div class="bt-subtitle" id="bt-period-meta">載入回測數據中...</div>
+                </div>
+                <div class="bt-toolbar-controls">
+                    <div class="bt-seg-group" id="bt-bench-switch" aria-label="基準指數切換"></div>
+                    <div class="bt-seg-group" id="bt-horizon-switch" aria-label="觀察期切換">
+                        <button type="button" class="bt-seg-btn" data-h="5">5日</button>
+                        <button type="button" class="bt-seg-btn" data-h="10">10日</button>
+                        <button type="button" class="bt-seg-btn active" data-h="20">20日</button>
+                        <button type="button" class="bt-seg-btn" data-h="60">60日</button>
+                    </div>
+                </div>
+            </div>
+
+            <!-- 核心結論卡片：恐慌真的跌？樂觀真的漲？ -->
+            <div class="bt-verdict-grid" id="bt-verdict-grid"></div>
+
+            <!-- 互動式雙圖聯動走勢 -->
+            <div class="section-header" style="justify-content:space-between;flex-wrap:wrap;gap:0.6rem;">
+                <span class="section-title">📈 近一年大盤走勢 vs 綜合情緒分數（同步聯動）</span>
+                <div class="bt-chart-toggles">
+                    <label><input type="checkbox" id="bt-mk-fear" checked> <span style="color:#f85149;">●</span> 標記恐慌觸發</label>
+                    <label><input type="checkbox" id="bt-mk-opt" checked> <span style="color:#3fb950;">●</span> 標記樂觀／貪婪觸發</label>
+                </div>
+            </div>
+            <div class="bt-chart-card">
+                <div class="bt-chart-hud" id="bt-chart-hud">滑鼠移至圖表上可同步檢視每日大盤點位、情緒分數與後續 5／10／20 日實際漲跌幅</div>
+                <div class="bt-chart-label">指數收盤走勢（含波段情緒觸發點）</div>
+                <div id="bt-price-chart" class="bt-chart-box" style="height:260px;"></div>
+                <div class="bt-chart-label" style="border-top:1px solid #21262d;">綜合市場情緒分數（0 ~ 100｜虛線：25 極度恐慌 / 45 恐慌 / 55 樂觀 / 75 極度貪婪）</div>
+                <div id="bt-score-chart" class="bt-chart-box" style="height:210px;"></div>
+            </div>
+
+            <!-- 五級情緒區間回測績效（圖表 + 表格） -->
+            <div class="section-header">
+                <span class="section-title" id="bt-zone-title">📊 五級情緒區間未來報酬與勝率分佈</span>
+            </div>
+            <div class="bt-zone-bars-card" id="bt-zone-bars"></div>
+            <div class="ma-table-wrap">
+                <table class="ma-table bt-table" id="bt-zone-table"></table>
+            </div>
+
+            <!-- 三大子維度拆解：誰最準？ -->
+            <div class="section-header">
+                <span class="section-title">🔬 三大子維度準確度拆解（全球情緒 vs 大盤趨勢 vs 台股籌碼）</span>
+            </div>
+            <div class="ma-table-wrap">
+                <table class="ma-table bt-table" id="bt-sub-table"></table>
+            </div>
+
+            <!-- 獨立波段事件實測紀錄 -->
+            <div class="section-header" style="justify-content:space-between;flex-wrap:wrap;gap:0.6rem;">
+                <span class="section-title">🗓️ 獨立情緒觸發事件實測紀錄（消除連續交易日重複計數）</span>
+                <div class="bt-seg-group" id="bt-event-filter">
+                    <button type="button" class="bt-seg-btn active" data-ev="all">全部事件</button>
+                    <button type="button" class="bt-seg-btn" data-ev="fear">😰 恐慌觸發</button>
+                    <button type="button" class="bt-seg-btn" data-ev="optimism">😊 樂觀觸發</button>
+                </div>
+            </div>
+            <div class="bt-event-summary" id="bt-event-summary"></div>
+            <div class="ma-table-wrap">
+                <table class="ma-table bt-table" id="bt-event-table"></table>
+            </div>
+
+            <!-- 近一年配置策略實測 -->
+            <div class="section-header">
+                <span class="section-title">⚖️ 近一年 T+1 配置策略實測（順勢避險 vs 反向抄底 vs 買進持有）</span>
+            </div>
+            <div class="bt-strat-grid" id="bt-strat-grid"></div>
+
+            <!-- 方法論與資料來源說明 -->
+            <div class="bt-method-box" id="bt-method-box"></div>
+        </div>
+        <script>
+        window.__SENTIMENT_BACKTEST__ = {bt_json};
+        </script>
+    """
+
+
+ACCURACY_TAB_CSS = """
+        /* ── 分頁導覽列 ── */
+        .portal-nav {
+            background: #11161f;
+            border-bottom: 1px solid #21262d;
+            position: sticky;
+            top: 0;
+            z-index: 50;
+            backdrop-filter: blur(8px);
+        }
+        .portal-nav-inner {
+            max-width: 1240px;
+            margin: 0 auto;
+            padding: 0 1.5rem;
+            display: flex;
+            gap: 0.4rem;
+            overflow-x: auto;
+        }
+        .portal-tab-btn {
+            appearance: none;
+            background: transparent;
+            border: none;
+            border-bottom: 2.5px solid transparent;
+            color: #8b949e;
+            font-family: inherit;
+            font-size: 0.94rem;
+            font-weight: 600;
+            padding: 0.9rem 1.2rem;
+            cursor: pointer;
+            display: inline-flex;
+            align-items: center;
+            gap: 0.45rem;
+            white-space: nowrap;
+            transition: color 0.18s, border-color 0.18s, background 0.18s;
+        }
+        .portal-tab-btn:hover { color: #e6edf3; background: rgba(96, 165, 250, 0.05); }
+        .portal-tab-btn.active { color: #60a5fa; border-bottom-color: #60a5fa; }
+        .tab-pill {
+            font-size: 0.7rem;
+            padding: 1px 7px;
+            border-radius: 999px;
+            background: rgba(96, 165, 250, 0.16);
+            color: #93c5fd;
+            font-weight: 600;
+        }
+        .tab-panel { display: none; }
+        .tab-panel.active { display: block; }
+        .gauge-bt-link {
+            appearance: none;
+            background: rgba(96, 165, 250, 0.1);
+            border: 1px solid rgba(96, 165, 250, 0.3);
+            color: #93c5fd;
+            border-radius: 999px;
+            padding: 0.32rem 0.78rem;
+            font-size: 0.78rem;
+            font-weight: 600;
+            cursor: pointer;
+            font-family: inherit;
+            white-space: nowrap;
+            transition: all 0.18s;
+        }
+        .gauge-bt-link:hover { background: rgba(96, 165, 250, 0.22); border-color: #60a5fa; color: #fff; }
+
+        /* ── 情緒準確度回測分頁樣式 ── */
+        .bt-empty {
+            background: #161b22;
+            border: 1px solid #30363d;
+            border-radius: 12px;
+            padding: 3.5rem 1.5rem;
+            text-align: center;
+        }
+        .bt-toolbar {
+            display: flex;
+            justify-content: space-between;
+            align-items: flex-end;
+            flex-wrap: wrap;
+            gap: 1rem;
+            margin-bottom: 1.4rem;
+            padding-bottom: 1rem;
+            border-bottom: 1px solid #21262d;
+        }
+        .bt-title { font-size: 1.35rem; font-weight: 700; color: #f0f6fc; }
+        .bt-subtitle { font-size: 0.85rem; color: #8b949e; margin-top: 0.25rem; }
+        .bt-toolbar-controls { display: flex; flex-wrap: wrap; gap: 0.6rem; align-items: center; }
+        .bt-seg-group {
+            display: inline-flex;
+            background: #161b22;
+            border: 1px solid #30363d;
+            border-radius: 10px;
+            padding: 3px;
+            gap: 2px;
+        }
+        .bt-seg-btn {
+            appearance: none;
+            border: none;
+            background: transparent;
+            color: #8b949e;
+            font-family: inherit;
+            font-size: 0.8rem;
+            font-weight: 600;
+            padding: 0.36rem 0.78rem;
+            border-radius: 7px;
+            cursor: pointer;
+            transition: all 0.16s;
+            white-space: nowrap;
+        }
+        .bt-seg-btn:hover { color: #e6edf3; }
+        .bt-seg-btn.active { background: rgba(96, 165, 250, 0.2); color: #60a5fa; }
+
+        .bt-verdict-grid {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 1.15rem;
+            margin-bottom: 1.8rem;
+        }
+        .bt-verdict-card {
+            background: #161b22;
+            border: 1px solid #30363d;
+            border-radius: 12px;
+            padding: 1.35rem;
+            display: flex;
+            flex-direction: column;
+            gap: 0.7rem;
+        }
+        .bt-verdict-card.card-fear { border-top: 3px solid #f97316; }
+        .bt-verdict-card.card-opt { border-top: 3px solid #22c55e; }
+        .bt-verdict-card.card-overall { border-top: 3px solid #60a5fa; }
+        .bt-vc-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 0.5rem; }
+        .bt-vc-q { font-size: 0.88rem; font-weight: 700; color: #c9d1d9; }
+        .bt-vc-badge {
+            font-size: 0.72rem;
+            font-weight: 700;
+            padding: 2px 8px;
+            border-radius: 999px;
+            white-space: nowrap;
+        }
+        .bt-badge-mom { background: rgba(63, 185, 80, 0.16); color: #3fb950; border: 1px solid rgba(63, 185, 80, 0.35); }
+        .bt-badge-con { background: rgba(249, 115, 22, 0.18); color: #fb923c; border: 1px solid rgba(249, 115, 22, 0.38); }
+        .bt-badge-mix { background: rgba(234, 179, 8, 0.15); color: #facc15; border: 1px solid rgba(234, 179, 8, 0.35); }
+        .bt-badge-na { background: rgba(139, 148, 158, 0.15); color: #8b949e; border: 1px solid #30363d; }
+        .bt-vc-headline { font-size: 1.02rem; font-weight: 700; color: #f0f6fc; line-height: 1.4; }
+        .bt-vc-detail { font-size: 0.8rem; color: #8b949e; line-height: 1.55; }
+        .bt-vc-kpi-row { display: grid; grid-template-columns: 1fr 1fr; gap: 0.6rem; }
+        .bt-kpi {
+            background: #0d1117;
+            border: 1px solid #21262d;
+            border-radius: 8px;
+            padding: 0.6rem 0.75rem;
+        }
+        .bt-kpi-label { font-size: 0.72rem; color: #8b949e; }
+        .bt-kpi-val { font-size: 1.25rem; font-weight: 700; margin-top: 2px; }
+        .bt-kpi-sub { font-size: 0.72rem; color: #8b949e; margin-top: 1px; }
+        .bt-split-bar {
+            display: flex;
+            height: 8px;
+            border-radius: 999px;
+            overflow: hidden;
+            background: #21262d;
+            margin-top: 2px;
+        }
+        .bt-split-down { background: #f85149; }
+        .bt-split-up { background: #3fb950; }
+        .bt-split-legend { display: flex; justify-content: space-between; font-size: 0.74rem; color: #8b949e; margin-top: 3px; }
+        .bt-horizon-strip {
+            display: grid;
+            grid-template-columns: repeat(4, 1fr);
+            gap: 0.35rem;
+            padding-top: 0.45rem;
+            border-top: 1px solid #21262d;
+            font-size: 0.72rem;
+            text-align: center;
+        }
+        .bt-hs-item { background: #0d1117; border-radius: 6px; padding: 0.35rem 0.2rem; border: 1px solid #21262d; }
+        .bt-hs-item.active { border-color: #60a5fa; background: rgba(96, 165, 250, 0.1); }
+        .bt-hs-h { color: #8b949e; font-size: 0.68rem; }
+        .bt-hs-v { font-weight: 700; margin-top: 1px; }
+
+        /* ── 雙圖聯動卡片 ── */
+        .bt-chart-toggles { display: flex; gap: 1rem; font-size: 0.82rem; color: #c9d1d9; align-items: center; }
+        .bt-chart-toggles label { cursor: pointer; display: inline-flex; align-items: center; gap: 0.3rem; }
+        .bt-chart-card {
+            background: #161b22;
+            border: 1px solid #30363d;
+            border-radius: 12px;
+            overflow: hidden;
+            margin-bottom: 1.8rem;
+        }
+        .bt-chart-hud {
+            padding: 0.72rem 1rem;
+            background: #1c2128;
+            border-bottom: 1px solid #21262d;
+            font-size: 0.82rem;
+            color: #c9d1d9;
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.4rem 1rem;
+            align-items: center;
+            min-height: 42px;
+        }
+        .bt-chart-label {
+            padding: 0.4rem 1rem;
+            font-size: 0.74rem;
+            color: #8b949e;
+            background: #131722;
+            font-weight: 600;
+        }
+        .bt-chart-box { width: 100%; position: relative; background: #131722; }
+
+        /* ── 五級區間視覺條形圖 ── */
+        .bt-zone-bars-card {
+            background: #161b22;
+            border: 1px solid #30363d;
+            border-radius: 12px;
+            padding: 1.2rem 1.35rem;
+            margin-bottom: 1rem;
+            display: flex;
+            flex-direction: column;
+            gap: 0.75rem;
+        }
+        .bt-zbar-row {
+            display: grid;
+            grid-template-columns: 155px 1fr 165px;
+            align-items: center;
+            gap: 0.9rem;
+            font-size: 0.84rem;
+        }
+        .bt-zbar-name { font-weight: 600; color: #e6edf3; white-space: nowrap; }
+        .bt-zbar-name small { color: #8b949e; font-weight: 400; margin-left: 4px; }
+        .bt-zbar-track {
+            position: relative;
+            height: 22px;
+            background: #0d1117;
+            border: 1px solid #21262d;
+            border-radius: 6px;
+            overflow: hidden;
+        }
+        .bt-zbar-zero {
+            position: absolute;
+            left: 50%;
+            top: 0;
+            bottom: 0;
+            width: 1px;
+            background: #484f58;
+        }
+        .bt-zbar-fill {
+            position: absolute;
+            top: 3px;
+            bottom: 3px;
+            border-radius: 4px;
+            transition: width 0.25s ease, left 0.25s ease;
+        }
+        .bt-zbar-meta { text-align: right; font-size: 0.8rem; white-space: nowrap; }
+
+        .bt-table .base-row td { background: rgba(96, 165, 250, 0.06); font-weight: 600; }
+        .bt-event-summary {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+            gap: 0.85rem;
+            margin-bottom: 1rem;
+        }
+        .bt-ev-card {
+            background: #161b22;
+            border: 1px solid #30363d;
+            border-radius: 10px;
+            padding: 0.9rem 1rem;
+        }
+        .bt-ev-card-title { font-size: 0.84rem; font-weight: 700; color: #f0f6fc; margin-bottom: 0.35rem; }
+        .bt-ev-card-nums { font-size: 0.78rem; color: #8b949e; line-height: 1.55; }
+
+        .bt-strat-grid {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 1.1rem;
+            margin-bottom: 1.8rem;
+        }
+        .bt-strat-card {
+            background: #161b22;
+            border: 1px solid #30363d;
+            border-radius: 12px;
+            padding: 1.25rem;
+        }
+        .bt-strat-card.best { border-color: #3fb950; box-shadow: 0 0 0 1px rgba(63, 185, 80, 0.25); }
+        .bt-strat-name { font-size: 1rem; font-weight: 700; color: #f0f6fc; }
+        .bt-strat-desc { font-size: 0.78rem; color: #8b949e; margin: 0.25rem 0 0.85rem; }
+        .bt-strat-ret { font-size: 1.65rem; font-weight: 700; margin-bottom: 0.6rem; }
+        .bt-strat-stats { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 0.45rem; font-size: 0.76rem; }
+        .bt-strat-stats div { background: #0d1117; border: 1px solid #21262d; border-radius: 7px; padding: 0.45rem 0.5rem; text-align: center; }
+        .bt-strat-stats span { display: block; color: #8b949e; font-size: 0.68rem; }
+        .bt-strat-stats strong { color: #e6edf3; }
+
+        .bt-method-box {
+            background: rgba(22, 27, 34, 0.7);
+            border: 1px solid #21262d;
+            border-radius: 12px;
+            padding: 1.15rem 1.35rem;
+            font-size: 0.82rem;
+            color: #8b949e;
+            line-height: 1.65;
+        }
+        .bt-method-box strong { color: #c9d1d9; }
+
+        @media (max-width: 960px) {
+            .bt-verdict-grid, .bt-strat-grid { grid-template-columns: 1fr; }
+        }
+        @media (max-width: 768px) {
+            .bt-zbar-row { grid-template-columns: 125px 1fr 130px; gap: 0.5rem; font-size: 0.78rem; }
+            .portal-tab-btn { padding: 0.78rem 0.9rem; font-size: 0.86rem; }
+        }
+"""
+
+
+ACCURACY_TAB_SCRIPT = r"""
+    // ── 分頁切換（即時儀表板 / 情緒準確度回測）──
+    let _btState = { bench: null, horizon: '20', eventFilter: 'all', rendered: false };
+    let _btPriceChart = null;
+    let _btScoreChart = null;
+    let _btResizeObs = null;
+
+    function switchPortalTab(tabName) {
+        document.querySelectorAll('.portal-tab-btn').forEach(btn => {
+            btn.classList.toggle('active', btn.dataset.tab === tabName);
+        });
+        document.querySelectorAll('.tab-panel').forEach(p => {
+            p.classList.toggle('active', p.id === 'tab-' + tabName);
+        });
+        try {
+            history.replaceState(null, '', '#' + tabName);
+        } catch (e) {}
+
+        if (tabName === 'accuracy') {
+            if (!_btState.rendered) {
+                initBacktestTab();
+            } else {
+                setTimeout(resizeBacktestCharts, 40);
+            }
+        }
+    }
+
+    function _fmtPct(v, showPlus = true) {
+        if (v === null || v === undefined || Number.isNaN(v)) return '—';
+        const sign = (showPlus && v > 0) ? '+' : '';
+        return sign + Number(v).toFixed(2) + '%';
+    }
+    function _fmtRate(v) {
+        if (v === null || v === undefined || Number.isNaN(v)) return '—';
+        return Number(v).toFixed(1) + '%';
+    }
+    function _retColor(v) {
+        if (v === null || v === undefined) return '#8b949e';
+        return v > 0 ? '#3fb950' : (v < 0 ? '#f85149' : '#e6edf3');
+    }
+    function _badgeClass(type) {
+        if (type === 'momentum') return 'bt-badge-mom';
+        if (type === 'contrarian') return 'bt-badge-con';
+        if (type === 'mixed') return 'bt-badge-mix';
+        return 'bt-badge-na';
+    }
+    function _scoreColor(s) {
+        if (s === null || s === undefined) return '#8b949e';
+        if (s < 25) return '#ef4444';
+        if (s < 45) return '#f97316';
+        if (s <= 55) return '#eab308';
+        if (s < 75) return '#22c55e';
+        return '#10b981';
+    }
+
+    function initBacktestTab() {
+        const data = window.__SENTIMENT_BACKTEST__;
+        if (!data || !data.benchmarks) return;
+        _btState.rendered = true;
+        _btState.bench = data.default_benchmark || Object.keys(data.benchmarks)[0];
+
+        // 基準指數切換鈕
+        const benchWrap = document.getElementById('bt-bench-switch');
+        if (benchWrap) {
+            benchWrap.innerHTML = '';
+            Object.keys(data.benchmarks).forEach(sym => {
+                const b = data.benchmarks[sym];
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = 'bt-seg-btn' + (sym === _btState.bench ? ' active' : '');
+                btn.dataset.sym = sym;
+                btn.textContent = (b.is_tw_market ? '🇹🇼 ' : '🇺🇸 ') + b.name;
+                btn.onclick = () => {
+                    _btState.bench = sym;
+                    benchWrap.querySelectorAll('.bt-seg-btn').forEach(x => x.classList.toggle('active', x.dataset.sym === sym));
+                    renderBacktestView();
+                };
+                benchWrap.appendChild(btn);
+            });
+        }
+
+        // 觀察期切換鈕
+        document.querySelectorAll('#bt-horizon-switch .bt-seg-btn').forEach(btn => {
+            btn.onclick = () => {
+                _btState.horizon = btn.dataset.h;
+                document.querySelectorAll('#bt-horizon-switch .bt-seg-btn').forEach(x => x.classList.toggle('active', x.dataset.h === _btState.horizon));
+                renderBacktestView(false);
+            };
+        });
+
+        // 事件過濾鈕
+        document.querySelectorAll('#bt-event-filter .bt-seg-btn').forEach(btn => {
+            btn.onclick = () => {
+                _btState.eventFilter = btn.dataset.ev;
+                document.querySelectorAll('#bt-event-filter .bt-seg-btn').forEach(x => x.classList.toggle('active', x.dataset.ev === _btState.eventFilter));
+                const b = data.benchmarks[_btState.bench];
+                if (b) renderBacktestEvents(b);
+            };
+        });
+
+        // 標記開關
+        ['bt-mk-fear', 'bt-mk-opt'].forEach(id => {
+            const el = document.getElementById(id);
+            if (el) el.onchange = () => {
+                const b = data.benchmarks[_btState.bench];
+                if (b) renderBacktestCharts(b);
+            };
+        });
+
+        renderBacktestView(true);
+    }
+
+    function renderBacktestView(rebuildCharts = true) {
+        const data = window.__SENTIMENT_BACKTEST__;
+        if (!data || !data.benchmarks) return;
+        const b = data.benchmarks[_btState.bench];
+        if (!b) return;
+        const h = _btState.horizon;
+
+        const metaEl = document.getElementById('bt-period-meta');
+        if (metaEl) {
+            const prColor = _retColor(b.period_return_pct);
+            metaEl.innerHTML =
+                `回測區間：<strong>${b.start_date} ~ ${b.end_date}</strong>（共 <strong>${b.trading_days}</strong> 交易日）` +
+                `｜同期 ${b.name} 漲跌：<strong style="color:${prColor}">${_fmtPct(b.period_return_pct)}</strong>` +
+                `｜情緒分數範圍：<strong>${b.score_summary.min} ~ ${b.score_summary.max}</strong>（中位數 ${b.score_summary.median}）`;
+        }
+
+        renderVerdictCards(b, h);
+        renderZoneBarsAndTable(b, h);
+        renderSubAttribution(b);
+        renderBacktestEvents(b);
+        renderStrategies(b);
+        renderMethodology(data, b);
+
+        if (rebuildCharts) {
+            setTimeout(() => renderBacktestCharts(b), 30);
+        }
+    }
+
+    function renderVerdictCards(b, h) {
+        const grid = document.getElementById('bt-verdict-grid');
+        if (!grid) return;
+        const fH = b.fear.horizons[h] || {};
+        const oH = b.optimism.horizons[h] || {};
+        const baseH = b.baseline.horizons[h] || {};
+        const dirH = b.directional[h] || {};
+        const efH = b.extreme_fear.horizons[h] || {};
+        const egH = b.extreme_greed.horizons[h] || {};
+
+        const hsStrip = (grp, wantDown) => {
+            return ['5', '10', '20', '60'].map(k => {
+                const s = grp.horizons[k] || {};
+                const rate = wantDown ? s.down_rate : s.up_rate;
+                const active = k === h ? ' active' : '';
+                return `<div class="bt-hs-item${active}">
+                    <div class="bt-hs-h">+${k}日</div>
+                    <div class="bt-hs-v" style="color:${_retColor(s.avg)}">${_fmtPct(s.avg)}</div>
+                    <div class="bt-hs-h">${wantDown ? '跌' : '漲'} ${_fmtRate(rate)}</div>
+                </div>`;
+            }).join('');
+        };
+
+        const fDown = fH.down_rate ?? 0;
+        const fUp = fH.up_rate ?? 0;
+        const oUp = oH.up_rate ?? 0;
+        const oDown = oH.down_rate ?? 0;
+
+        const fv = b.verdicts.fear;
+        const ov = b.verdicts.optimism;
+        const av = b.verdicts.overall;
+
+        grid.innerHTML = `
+            <div class="bt-verdict-card card-fear">
+                <div class="bt-vc-head">
+                    <div class="bt-vc-q">😰 恐慌區間（&lt; 45 分）真的跌嗎？</div>
+                    <span class="bt-vc-badge ${_badgeClass(fv.type)}">${fv.tag}</span>
+                </div>
+                <div class="bt-vc-headline">${fv.headline}</div>
+                <div class="bt-vc-kpi-row">
+                    <div class="bt-kpi">
+                        <div class="bt-kpi-label">未來 ${h} 日真的下跌（順勢）</div>
+                        <div class="bt-kpi-val" style="color:${fDown >= 55 ? '#f85149' : '#e6edf3'}">${_fmtRate(fH.down_rate)}</div>
+                        <div class="bt-kpi-sub">共 ${b.fear.days} 天（${b.fear.pct_days}%）｜有效 ${fH.n ?? 0} 筆</div>
+                    </div>
+                    <div class="bt-kpi">
+                        <div class="bt-kpi-label">未來 ${h} 日平均報酬</div>
+                        <div class="bt-kpi-val" style="color:${_retColor(fH.avg)}">${_fmtPct(fH.avg)}</div>
+                        <div class="bt-kpi-sub">中位數 ${_fmtPct(fH.median)}｜基準 ${_fmtPct(baseH.avg)}</div>
+                    </div>
+                </div>
+                <div>
+                    <div class="bt-split-bar">
+                        <div class="bt-split-down" style="width:${fDown}%"></div>
+                        <div class="bt-split-up" style="width:${fUp}%"></div>
+                    </div>
+                    <div class="bt-split-legend">
+                        <span style="color:#f85149;">📉 下跌 ${_fmtRate(fH.down_rate)}</span>
+                        <span style="color:#3fb950;">📈 反彈 ${_fmtRate(fH.up_rate)}</span>
+                    </div>
+                </div>
+                <div class="bt-vc-detail">${fv.detail}${b.extreme_fear.days > 0 ? `<br>其中<strong>極度恐慌 (&lt;25)</strong> 共 ${b.extreme_fear.days} 天：+${h}日均 <span style="color:${_retColor(efH.avg)};font-weight:600;">${_fmtPct(efH.avg)}</span>（反彈率 ${_fmtRate(efH.up_rate)}）。` : ''}</div>
+                <div class="bt-horizon-strip">${hsStrip(b.fear, true)}</div>
+            </div>
+
+            <div class="bt-verdict-card card-opt">
+                <div class="bt-vc-head">
+                    <div class="bt-vc-q">😊 樂觀區間（&gt; 55 分）真的漲嗎？</div>
+                    <span class="bt-vc-badge ${_badgeClass(ov.type)}">${ov.tag}</span>
+                </div>
+                <div class="bt-vc-headline">${ov.headline}</div>
+                <div class="bt-vc-kpi-row">
+                    <div class="bt-kpi">
+                        <div class="bt-kpi-label">未來 ${h} 日真的上漲（順勢）</div>
+                        <div class="bt-kpi-val" style="color:${oUp >= 55 ? '#3fb950' : '#e6edf3'}">${_fmtRate(oH.up_rate)}</div>
+                        <div class="bt-kpi-sub">共 ${b.optimism.days} 天（${b.optimism.pct_days}%）｜有效 ${oH.n ?? 0} 筆</div>
+                    </div>
+                    <div class="bt-kpi">
+                        <div class="bt-kpi-label">未來 ${h} 日平均報酬</div>
+                        <div class="bt-kpi-val" style="color:${_retColor(oH.avg)}">${_fmtPct(oH.avg)}</div>
+                        <div class="bt-kpi-sub">中位數 ${_fmtPct(oH.median)}｜基準 ${_fmtPct(baseH.avg)}</div>
+                    </div>
+                </div>
+                <div>
+                    <div class="bt-split-bar">
+                        <div class="bt-split-up" style="width:${oUp}%"></div>
+                        <div class="bt-split-down" style="width:${oDown}%"></div>
+                    </div>
+                    <div class="bt-split-legend">
+                        <span style="color:#3fb950;">📈 上漲 ${_fmtRate(oH.up_rate)}</span>
+                        <span style="color:#f85149;">📉 拉回 ${_fmtRate(oH.down_rate)}</span>
+                    </div>
+                </div>
+                <div class="bt-vc-detail">${ov.detail}${b.extreme_greed.days > 0 ? `<br>其中<strong>極度貪婪 (&gt;=75)</strong> 共 ${b.extreme_greed.days} 天：+${h}日均 <span style="color:${_retColor(egH.avg)};font-weight:600;">${_fmtPct(egH.avg)}</span>（上漲率 ${_fmtRate(egH.up_rate)}）。` : ''}</div>
+                <div class="bt-horizon-strip">${hsStrip(b.optimism, false)}</div>
+            </div>
+
+            <div class="bt-verdict-card card-overall">
+                <div class="bt-vc-head">
+                    <div class="bt-vc-q">🎯 指標屬性診斷（順勢 vs 反向）</div>
+                    <span class="bt-vc-badge ${_badgeClass(av.type)}">${av.tag}</span>
+                </div>
+                <div class="bt-vc-headline">${av.summary}</div>
+                <div class="bt-vc-kpi-row">
+                    <div class="bt-kpi">
+                        <div class="bt-kpi-label">${h} 日順勢方向準確率</div>
+                        <div class="bt-kpi-val" style="color:${(dirH.momentum_accuracy ?? 0) >= 55 ? '#3fb950' : '#e6edf3'}">${_fmtRate(dirH.momentum_accuracy)}</div>
+                        <div class="bt-kpi-sub">反向準確率 ${_fmtRate(dirH.contrarian_accuracy)}（${dirH.n_signals ?? 0} 筆）</div>
+                    </div>
+                    <div class="bt-kpi">
+                        <div class="bt-kpi-label">樂觀 − 恐慌 報酬差</div>
+                        <div class="bt-kpi-val" style="color:${_retColor(dirH.spread_opt_minus_fear)}">${_fmtPct(dirH.spread_opt_minus_fear)}</div>
+                        <div class="bt-kpi-sub">&gt;0 偏順勢｜&lt;0 偏反向</div>
+                    </div>
+                </div>
+                <div class="bt-vc-kpi-row">
+                    <div class="bt-kpi">
+                        <div class="bt-kpi-label">與未來 ${h} 日相關 (Spearman)</div>
+                        <div class="bt-kpi-val" style="font-size:1.05rem;color:${_retColor(dirH.corr_spearman)}">${dirH.corr_spearman !== null && dirH.corr_spearman !== undefined ? (dirH.corr_spearman > 0 ? '+' : '') + dirH.corr_spearman.toFixed(3) : '—'}</div>
+                        <div class="bt-kpi-sub">衡量領先預測力</div>
+                    </div>
+                    <div class="bt-kpi">
+                        <div class="bt-kpi-label">與過去 20 日相關 (同步性)</div>
+                        <div class="bt-kpi-val" style="font-size:1.05rem;color:#60a5fa;">${b.corr_past_20 !== null && b.corr_past_20 !== undefined ? (b.corr_past_20 > 0 ? '+' : '') + b.corr_past_20.toFixed(3) : '—'}</div>
+                        <div class="bt-kpi-sub">越接近 +1 越屬同步指標</div>
+                    </div>
+                </div>
+                <div class="bt-horizon-strip">${['5','10','20','60'].map(k => {
+                    const dk = b.directional[k] || {};
+                    return `<div class="bt-hs-item${k === h ? ' active' : ''}">
+                        <div class="bt-hs-h">+${k}日順勢</div>
+                        <div class="bt-hs-v" style="color:${(dk.momentum_accuracy ?? 0) >= 55 ? '#3fb950' : '#e6edf3'}">${_fmtRate(dk.momentum_accuracy)}</div>
+                        <div class="bt-hs-h">差 ${_fmtPct(dk.spread_opt_minus_fear)}</div>
+                    </div>`;
+                }).join('')}</div>
+            </div>
+        `;
+    }
+
+    function renderZoneBarsAndTable(b, h) {
+        const titleEl = document.getElementById('bt-zone-title');
+        if (titleEl) titleEl.textContent = `📊 五級情緒區間未來報酬與勝率分佈（條形圖顯示：未來 ${h} 日平均報酬）`;
+
+        const barsEl = document.getElementById('bt-zone-bars');
+        const rows = [...b.zones, {
+            emoji: '📌', label: '全期基準', range: '全部交易日', color: '#60a5fa',
+            days: b.baseline.days, pct_days: 100.0, horizons: b.baseline.horizons, note: '大盤自然走勢基準', isBase: true
+        }];
+        const vals = rows.map(r => Math.abs((r.horizons[h] && r.horizons[h].avg) || 0));
+        const maxAbs = Math.max(2.0, ...vals);
+
+        if (barsEl) {
+            barsEl.innerHTML = rows.map(r => {
+                const sh = r.horizons[h] || {};
+                const avg = sh.avg;
+                const wPct = avg !== null && avg !== undefined ? Math.min(48, Math.abs(avg) / maxAbs * 48) : 0;
+                const leftPct = (avg !== null && avg < 0) ? (50 - wPct) : 50;
+                const fillColor = avg === null || avg === undefined ? '#30363d' : (avg >= 0 ? '#3fb950' : '#f85149');
+                return `<div class="bt-zbar-row">
+                    <div class="bt-zbar-name">${r.emoji} ${r.label} <small>(${r.days}天)</small></div>
+                    <div class="bt-zbar-track">
+                        <div class="bt-zbar-zero"></div>
+                        <div class="bt-zbar-fill" style="left:${leftPct}%;width:${wPct}%;background:${fillColor};"></div>
+                    </div>
+                    <div class="bt-zbar-meta">
+                        <strong style="color:${_retColor(avg)}">${_fmtPct(avg)}</strong>
+                        <span style="color:#8b949e;margin-left:6px;">漲 ${_fmtRate(sh.up_rate)}</span>
+                    </div>
+                </div>`;
+            }).join('');
+        }
+
+        const tbl = document.getElementById('bt-zone-table');
+        if (!tbl) return;
+        const cellH = (sh) => {
+            if (!sh || !sh.n) return `<td class="num-cell muted">—</td>`;
+            return `<td class="num-cell">
+                <strong style="color:${_retColor(sh.avg)}">${_fmtPct(sh.avg)}</strong>
+                <div class="bias-sub">漲 ${_fmtRate(sh.up_rate)} / 跌 ${_fmtRate(sh.down_rate)}</div>
+            </td>`;
+        };
+        tbl.innerHTML = `
+            <thead>
+                <tr>
+                    <th>情緒區間</th>
+                    <th class="num-cell">分數範圍</th>
+                    <th class="num-cell">天數 (佔比)</th>
+                    <th class="num-cell">未來 5 日</th>
+                    <th class="num-cell">未來 10 日</th>
+                    <th class="num-cell">未來 20 日</th>
+                    <th class="num-cell">未來 60 日</th>
+                    <th>20日實證判讀</th>
+                </tr>
+            </thead>
+            <tbody>
+                ${rows.map(r => `
+                    <tr class="${r.isBase ? 'base-row' : ''}">
+                        <td><span style="color:${r.color};font-weight:700;">${r.emoji} ${r.label}</span></td>
+                        <td class="num-cell" style="color:#8b949e;">${r.range}</td>
+                        <td class="num-cell">${r.days} 天 <span class="muted">(${r.pct_days}%)</span></td>
+                        ${cellH(r.horizons['5'])}
+                        ${cellH(r.horizons['10'])}
+                        ${cellH(r.horizons['20'])}
+                        ${cellH(r.horizons['60'])}
+                        <td><span class="trend-badge ${r.note.includes('續跌') || r.note.includes('拉回') ? 'badge-bear' : (r.note.includes('走揚') || r.note.includes('反彈') ? 'badge-bull' : 'badge-neutral')}">${r.note}</span></td>
+                    </tr>
+                `).join('')}
+            </tbody>
+        `;
+    }
+
+    function renderSubAttribution(b) {
+        const tbl = document.getElementById('bt-sub-table');
+        if (!tbl) return;
+        const subs = b.sub_attribution || [];
+        tbl.innerHTML = `
+            <thead>
+                <tr>
+                    <th>指標維度</th>
+                    <th class="num-cell">權重</th>
+                    <th class="num-cell">恐慌 (&lt;45) +5日</th>
+                    <th class="num-cell">恐慌 (&lt;45) +20日</th>
+                    <th class="num-cell">樂觀 (&gt;55) +5日</th>
+                    <th class="num-cell">樂觀 (&gt;55) +20日</th>
+                    <th class="num-cell">5日順勢準確率</th>
+                    <th class="num-cell">20日順勢準確率</th>
+                    <th class="num-cell">20日相關係數</th>
+                </tr>
+            </thead>
+            <tbody>
+                ${subs.map(s => `
+                    <tr class="${s.key === 'overall' ? 'base-row' : ''}">
+                        <td><strong>${s.label}</strong></td>
+                        <td class="num-cell muted">${s.weight}</td>
+                        <td class="num-cell"><strong style="color:${_retColor(s.fear_avg_5)}">${_fmtPct(s.fear_avg_5)}</strong><div class="bias-sub">跌 ${_fmtRate(s.fear_down_5)} (${s.fear_days}天)</div></td>
+                        <td class="num-cell"><strong style="color:${_retColor(s.fear_avg_20)}">${_fmtPct(s.fear_avg_20)}</strong><div class="bias-sub">跌 ${_fmtRate(s.fear_down_20)}</div></td>
+                        <td class="num-cell"><strong style="color:${_retColor(s.opt_avg_5)}">${_fmtPct(s.opt_avg_5)}</strong><div class="bias-sub">漲 ${_fmtRate(s.opt_up_5)} (${s.opt_days}天)</div></td>
+                        <td class="num-cell"><strong style="color:${_retColor(s.opt_avg_20)}">${_fmtPct(s.opt_avg_20)}</strong><div class="bias-sub">漲 ${_fmtRate(s.opt_up_20)}</div></td>
+                        <td class="num-cell"><strong>${_fmtRate(s.mom_acc_5)}</strong></td>
+                        <td class="num-cell"><strong>${_fmtRate(s.mom_acc_20)}</strong></td>
+                        <td class="num-cell" style="color:${_retColor(s.spearman_20)};font-weight:600;">${s.spearman_20 !== null && s.spearman_20 !== undefined ? (s.spearman_20 > 0 ? '+' : '') + s.spearman_20.toFixed(3) : '—'}</td>
+                    </tr>
+                `).join('')}
+            </tbody>
+        `;
+    }
+
+    function renderBacktestEvents(b) {
+        const sumEl = document.getElementById('bt-event-summary');
+        const tbl = document.getElementById('bt-event-table');
+        const ev = b.events || { list: [], summary: {} };
+
+        if (sumEl) {
+            const keys = ['extreme_fear', 'fear_entry', 'opt_entry', 'extreme_greed'];
+            sumEl.innerHTML = keys.map(k => {
+                const s = ev.summary[k];
+                if (!s) return '';
+                const isFear = s.direction === 'fear';
+                return `<div class="bt-ev-card" style="border-left:3px solid ${isFear ? '#f97316' : '#22c55e'};">
+                    <div class="bt-ev-card-title">${isFear ? '🔻' : '🚀'} ${s.label} · <strong>${s.count} 次</strong></div>
+                    <div class="bt-ev-card-nums">
+                        +5日均 <strong style="color:${_retColor(s.avg_5)}">${_fmtPct(s.avg_5)}</strong>（順勢命中 ${_fmtRate(s.hit_rate_5)}）<br>
+                        +20日均 <strong style="color:${_retColor(s.avg_20)}">${_fmtPct(s.avg_20)}</strong>（順勢命中 ${_fmtRate(s.hit_rate_20)}）
+                    </div>
+                </div>`;
+            }).join('');
+        }
+
+        if (!tbl) return;
+        const filtered = (ev.list || []).filter(item => _btState.eventFilter === 'all' || item.direction === _btState.eventFilter);
+        if (!filtered.length) {
+            tbl.innerHTML = `<tbody><tr><td style="text-align:center;padding:2rem;color:#8b949e;">此篩選條件下近一年無觸發事件</td></tr></tbody>`;
+            return;
+        }
+        tbl.innerHTML = `
+            <thead>
+                <tr>
+                    <th>觸發日期</th>
+                    <th>事件類型</th>
+                    <th class="num-cell">當日分數</th>
+                    <th class="num-cell">當日收盤</th>
+                    <th class="num-cell">+5日漲跌</th>
+                    <th class="num-cell">+10日漲跌</th>
+                    <th class="num-cell">+20日漲跌</th>
+                    <th class="num-cell">20日內高／低</th>
+                    <th>20日順勢判定</th>
+                </tr>
+            </thead>
+            <tbody>
+                ${filtered.map(e => {
+                    const isFear = e.direction === 'fear';
+                    const typeBadge = `<span class="sig-chip ${isFear ? 'sig-bear' : 'sig-bull'}">${e.label}</span>`;
+                    let verdictCell = `<span class="muted">⏳ 未滿20日</span>`;
+                    if (e.momentum_hit_20 === true) {
+                        verdictCell = `<span class="trend-badge badge-bull">✅ 順勢命中（${isFear ? '真的跌' : '真的漲'}）</span>`;
+                    } else if (e.momentum_hit_20 === false) {
+                        verdictCell = `<span class="trend-badge badge-bear">↩️ 反向（${isFear ? '反而漲' : '反而跌'}）</span>`;
+                    }
+                    const hl = (e.max_gain_20 !== null && e.max_dd_20 !== null)
+                        ? `<span style="color:#3fb950;">${_fmtPct(e.max_gain_20)}</span> / <span style="color:#f85149;">${_fmtPct(e.max_dd_20)}</span>`
+                        : '—';
+                    return `<tr>
+                        <td><strong>${e.date}</strong></td>
+                        <td>${typeBadge}</td>
+                        <td class="num-cell" style="color:${_scoreColor(e.score)};font-weight:700;">${e.score}</td>
+                        <td class="num-cell">${Number(e.close).toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 })}</td>
+                        <td class="num-cell" style="color:${_retColor(e.fwd_5)};font-weight:600;">${_fmtPct(e.fwd_5)}</td>
+                        <td class="num-cell" style="color:${_retColor(e.fwd_10)};font-weight:600;">${_fmtPct(e.fwd_10)}</td>
+                        <td class="num-cell" style="color:${_retColor(e.fwd_20)};font-weight:700;">${_fmtPct(e.fwd_20)}</td>
+                        <td class="num-cell">${hl}</td>
+                        <td>${verdictCell}</td>
+                    </tr>`;
+                }).join('')}
+            </tbody>
+        `;
+    }
+
+    function renderStrategies(b) {
+        const grid = document.getElementById('bt-strat-grid');
+        if (!grid) return;
+        const list = b.strategies || [];
+        const bestRet = Math.max(...list.map(x => x.total_return_pct ?? -999));
+        grid.innerHTML = list.map(s => {
+            const isBest = s.total_return_pct === bestRet;
+            return `<div class="bt-strat-card${isBest ? ' best' : ''}">
+                <div class="bt-strat-name">${s.name} ${isBest ? '<span class="sig-chip sig-bull">近一年最高</span>' : ''}</div>
+                <div class="bt-strat-desc">${s.desc}</div>
+                <div class="bt-strat-ret" style="color:${_retColor(s.total_return_pct)}">${_fmtPct(s.total_return_pct)}</div>
+                <div class="bt-strat-stats">
+                    <div><span>最大回撤</span><strong style="color:#f85149;">${_fmtPct(s.max_drawdown_pct, false)}</strong></div>
+                    <div><span>報酬／回撤</span><strong>${s.return_over_mdd !== null ? s.return_over_mdd.toFixed(2) + 'x' : '—'}</strong></div>
+                    <div><span>平均持股</span><strong>${s.avg_exposure_pct}%</strong></div>
+                </div>
+            </div>`;
+        }).join('');
+    }
+
+    function renderMethodology(data, b) {
+        const box = document.getElementById('bt-method-box');
+        if (!box) return;
+        const ds = data.data_sources || {};
+        box.innerHTML = `
+            <strong>📘 回測方法論與資料說明（嚴格無未來資料洩漏）</strong><br>
+            • <strong>回測公式</strong>：完全重現 <code>market_sentiment.py</code> 綜合情緒模型（全球風險情緒 30%＋大盤均線趨勢 40%＋台股籌碼情緒 30%），所有均線、RSI 與三大法人／外資期貨 240 日滾動百分位皆僅使用當日（含）以前資料。<br>
+            • <strong>跨時區防洩漏</strong>：評估台股加權指數時，所有美股指數（S&amp;P 500／那指／費半）與全球指標（VIX／CNN／高收益債利差）均採前一日美股收盤值，確保台股收盤當下資訊完全已知。<br>
+            • <strong>本次納入之歷史資料</strong>：大盤指數（${(ds.indices || []).join('、') || '—'}）｜VIX ${ds.vix_days || 0} 日｜CNN 恐慌貪婪 ${ds.cnn_days || 0} 日｜FRED 高收益債利差 ${ds.hy_spread_days || 0} 日｜台股籌碼 ${ds.tw_chips_days || 0} 日。<br>
+            • <strong>判讀提醒</strong>：近一年僅代表特定市場週期（同期 ${b.name} ${_fmtPct(b.period_return_pct)}），策略模擬未計入交易稅與手續費，過去準確度不保證未來表現。
+        `;
+    }
+
+    function destroyBacktestCharts() {
+        if (_btResizeObs) { _btResizeObs.disconnect(); _btResizeObs = null; }
+        if (_btPriceChart) { _btPriceChart.remove(); _btPriceChart = null; }
+        if (_btScoreChart) { _btScoreChart.remove(); _btScoreChart = null; }
+    }
+
+    function resizeBacktestCharts() {
+        const pBox = document.getElementById('bt-price-chart');
+        const sBox = document.getElementById('bt-score-chart');
+        if (_btPriceChart && pBox && pBox.clientWidth > 0) {
+            _btPriceChart.applyOptions({ width: pBox.clientWidth });
+        }
+        if (_btScoreChart && sBox && sBox.clientWidth > 0) {
+            _btScoreChart.applyOptions({ width: sBox.clientWidth });
+        }
+    }
+
+    function renderBacktestCharts(b) {
+        destroyBacktestCharts();
+        const pBox = document.getElementById('bt-price-chart');
+        const sBox = document.getElementById('bt-score-chart');
+        const hud = document.getElementById('bt-chart-hud');
+        if (!pBox || !sBox || !b.daily_series || !b.daily_series.length) return;
+        if (typeof LightweightCharts === 'undefined') {
+            pBox.innerHTML = '<div style="padding:2rem;text-align:center;color:#f85149;">⚠️ 無法載入 Lightweight Charts 元件</div>';
+            return;
+        }
+
+        const seriesData = b.daily_series;
+        const byDate = {};
+        seriesData.forEach(d => { byDate[d.date] = d; });
+
+        const width = pBox.clientWidth || pBox.parentElement.clientWidth || 760;
+        const commonOpts = {
+            width,
+            layout: { background: { type: 'solid', color: '#131722' }, textColor: '#9ca3af' },
+            grid: { vertLines: { color: '#1e2130' }, horzLines: { color: '#1e2130' } },
+            crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
+            timeScale: { borderColor: '#2d3250', timeVisible: false },
+            rightPriceScale: { borderColor: '#2d3250' },
+        };
+
+        _btPriceChart = LightweightCharts.createChart(pBox, { ...commonOpts, height: 260 });
+        _btScoreChart = LightweightCharts.createChart(sBox, { ...commonOpts, height: 210 });
+
+        const priceSeries = _btPriceChart.addSeries(LightweightCharts.AreaSeries, {
+            lineColor: '#60a5fa',
+            topColor: 'rgba(96, 165, 250, 0.28)',
+            bottomColor: 'rgba(96, 165, 250, 0.02)',
+            lineWidth: 2,
+        });
+        priceSeries.setData(seriesData.map(d => ({ time: d.date, value: d.close })));
+
+        // 在大盤走勢上標記獨立恐慌／樂觀觸發點
+        const showFear = document.getElementById('bt-mk-fear')?.checked ?? true;
+        const showOpt = document.getElementById('bt-mk-opt')?.checked ?? true;
+        const evList = (b.events && b.events.list) ? [...b.events.list].reverse() : [];
+        const markers = [];
+        evList.forEach(e => {
+            if (e.direction === 'fear' && !showFear) return;
+            if (e.direction === 'optimism' && !showOpt) return;
+            const isExt = e.type === 'extreme_fear' || e.type === 'extreme_greed';
+            markers.push({
+                time: e.date,
+                position: e.direction === 'fear' ? 'belowBar' : 'aboveBar',
+                color: e.type === 'extreme_fear' ? '#ef4444' : (e.direction === 'fear' ? '#f97316' : (e.type === 'extreme_greed' ? '#10b981' : '#22c55e')),
+                shape: e.direction === 'fear' ? 'arrowUp' : 'arrowDown',
+                text: isExt ? (e.direction === 'fear' ? '極恐' : '極貪') : (e.direction === 'fear' ? '恐' : '樂'),
+            });
+        });
+        if (markers.length && typeof LightweightCharts.createSeriesMarkers === 'function') {
+            LightweightCharts.createSeriesMarkers(priceSeries, markers);
+        }
+
+        const scoreSeries = _btScoreChart.addSeries(LightweightCharts.LineSeries, {
+            color: '#f59e0b',
+            lineWidth: 2,
+            autoscaleInfoProvider: () => ({ priceRange: { minValue: 0, maxValue: 100 } }),
+        });
+        scoreSeries.setData(seriesData.map(d => ({ time: d.date, value: d.score })));
+
+        // 情緒區間參考線
+        [
+            { price: 75, color: 'rgba(16,185,129,0.65)', style: LightweightCharts.LineStyle.Dashed, title: '極度貪婪 75' },
+            { price: 55, color: 'rgba(34,197,94,0.45)', style: LightweightCharts.LineStyle.Dotted, title: '樂觀 55' },
+            { price: 45, color: 'rgba(249,115,22,0.45)', style: LightweightCharts.LineStyle.Dotted, title: '恐慌 45' },
+            { price: 25, color: 'rgba(239,68,68,0.65)', style: LightweightCharts.LineStyle.Dashed, title: '極度恐慌 25' },
+        ].forEach(l => {
+            scoreSeries.createPriceLine({
+                price: l.price,
+                color: l.color,
+                lineWidth: 1,
+                lineStyle: l.style,
+                axisLabelVisible: true,
+                title: l.title,
+            });
+        });
+
+        // 雙圖時間軸縮放／拖曳同步
+        let syncing = false;
+        _btPriceChart.timeScale().subscribeVisibleLogicalRangeChange(range => {
+            if (syncing || !range) return;
+            syncing = true;
+            _btScoreChart.timeScale().setVisibleLogicalRange(range);
+            syncing = false;
+        });
+        _btScoreChart.timeScale().subscribeVisibleLogicalRangeChange(range => {
+            if (syncing || !range) return;
+            syncing = true;
+            _btPriceChart.timeScale().setVisibleLogicalRange(range);
+            syncing = false;
+        });
+
+        // 十字線與 HUD 同步
+        const updateHud = (timeStr) => {
+            const d = byDate[timeStr];
+            if (!d || !hud) return;
+            hud.innerHTML =
+                `<span><strong>${d.date}</strong></span>` +
+                `<span>${b.name} <strong>${Number(d.close).toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 })}</strong></span>` +
+                `<span>綜合情緒 <strong style="color:${_scoreColor(d.score)}">${d.score} (${d.level})</strong></span>` +
+                `<span style="color:#8b949e;">全球 ${d.global ?? '—'} · 趨勢 ${d.trend ?? '—'} · 籌碼 ${d.chips ?? '—'}</span>` +
+                `<span>實際後續：+5日 <strong style="color:${_retColor(d.fwd_5)}">${_fmtPct(d.fwd_5)}</strong> ｜ +10日 <strong style="color:${_retColor(d.fwd_10)}">${_fmtPct(d.fwd_10)}</strong> ｜ +20日 <strong style="color:${_retColor(d.fwd_20)}">${_fmtPct(d.fwd_20)}</strong></span>`;
+        };
+
+        _btPriceChart.subscribeCrosshairMove(param => {
+            if (param.time && byDate[param.time]) {
+                updateHud(param.time);
+                _btScoreChart.setCrosshairPosition(byDate[param.time].score, param.time, scoreSeries);
+            }
+        });
+        _btScoreChart.subscribeCrosshairMove(param => {
+            if (param.time && byDate[param.time]) {
+                updateHud(param.time);
+                _btPriceChart.setCrosshairPosition(byDate[param.time].close, param.time, priceSeries);
+            }
+        });
+
+        _btPriceChart.timeScale().fitContent();
+        _btScoreChart.timeScale().fitContent();
+        updateHud(seriesData[seriesData.length - 1].date);
+
+        _btResizeObs = new ResizeObserver(entries => {
+            if (entries[0] && entries[0].contentRect.width > 0) {
+                const w = entries[0].contentRect.width;
+                if (_btPriceChart) _btPriceChart.applyOptions({ width: w });
+                if (_btScoreChart) _btScoreChart.applyOptions({ width: w });
+            }
+        });
+        _btResizeObs.observe(pBox);
+    }
+
+    window.addEventListener('DOMContentLoaded', () => {
+        if (window.location.hash === '#accuracy') {
+            switchPortalTab('accuracy');
+        }
+    });
+"""
+
+
 # ==========================================
 # 4. HTML Generation
 # ==========================================
 def generate_html():
     sentiment_data = load_or_compute_sentiment()
     sentiment_html = render_sentiment_section(sentiment_data)
+    backtest_data = load_or_compute_sentiment_backtest()
+    accuracy_tab_html = render_accuracy_tab(backtest_data)
     dashboard_data = fetch_dashboard_data()
     
     # Generate dashboard sections HTML
@@ -1100,6 +2182,7 @@ def generate_html():
             .index-price {{ font-size: 1.2rem; }}
             .card {{ padding: 1.4rem; }}
         }}
+        {ACCURACY_TAB_CSS}
     </style>
 </head>
 <body>
@@ -1120,6 +2203,13 @@ def generate_html():
             </div>
         </div>
     </header>
+
+    <nav class="portal-nav" aria-label="儀表板分頁">
+        <div class="portal-nav-inner">
+            <button type="button" class="portal-tab-btn active" data-tab="dashboard" onclick="switchPortalTab('dashboard')">🧭 即時儀表板</button>
+            <button type="button" class="portal-tab-btn" data-tab="accuracy" onclick="switchPortalTab('accuracy')">🎯 情緒準確度回測 <span class="tab-pill">近一年</span></button>
+        </div>
+    </nav>
     
     <script>
     async function refreshData() {{
@@ -1320,18 +2410,25 @@ def generate_html():
 
         chart.timeScale().fitContent();
     }}
+    {ACCURACY_TAB_SCRIPT}
     </script>
     <main>
-        {sentiment_html}
-        {dashboard_html}
+        <div id="tab-dashboard" class="tab-panel active">
+            {sentiment_html}
+            {dashboard_html}
 
-        <div class="section-header">
-            <span class="section-title">族群分析報告</span>
+            <div class="section-header">
+                <span class="section-title">族群分析報告</span>
+            </div>
+            <div class="report-grid">
+                {report_cards}
+            </div>
+            {no_reports}
         </div>
-        <div class="report-grid">
-            {report_cards}
+
+        <div id="tab-accuracy" class="tab-panel">
+            {accuracy_tab_html}
         </div>
-        {no_reports}
     </main>
     <footer>
         ⚠️ 本報告為量化模型輸出，僅供 AI 輔助分析參考，不構成投資建議。<br>

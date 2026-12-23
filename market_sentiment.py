@@ -179,7 +179,7 @@ def fetch_finmind_index_history(data_id: str, days: int = 730) -> pd.DataFrame:
     return df
 
 
-def analyze_index_trend(idx_meta: dict) -> dict:
+def analyze_index_trend(idx_meta: dict, return_raw_df: bool = False) -> dict:
     """計算單一大盤指數的 MA5~MA240、RSI14、乖離率與突破/跌破訊號。"""
     symbol = idx_meta["symbol"]
     name = idx_meta["name"]
@@ -194,7 +194,7 @@ def analyze_index_trend(idx_meta: dict) -> dict:
             df = fetch_finmind_index_history(finmind_id, days=730)
 
     if df.empty or len(df) < 25:
-        return {
+        out = {
             "symbol": symbol,
             "name": name,
             "region": idx_meta["region"],
@@ -202,7 +202,11 @@ def analyze_index_trend(idx_meta: dict) -> dict:
             "error": "無法取得足夠歷史行情資料",
             "signals": [],
         }
+        if return_raw_df:
+            out["_raw_df"] = df
+        return out
 
+    raw_df_copy = df.copy() if return_raw_df else None
     df = compute_technical_indicators(df)
     ta_summary = extract_ta_summary(df, name=name, symbol=symbol, include_chart_history=True, chart_bars=180)
 
@@ -377,17 +381,21 @@ def analyze_index_trend(idx_meta: dict) -> dict:
         "price_history": ta_summary["price_history"],
         "signals": all_signals,
         "error": None,
+        **({"_raw_df": raw_df_copy} if return_raw_df else {}),
     }
 
 
 # ============================================================
 # 3. 全球情緒指標：VIX、CNN Fear & Greed、FRED 利差
 # ============================================================
-def fetch_vix_sentiment() -> dict:
-    """抓取 VIX 恐慌指數最新值與近 5 日變化。"""
-    df = fetch_yahoo_history("^VIX", range_str="1mo", interval="1d")
+def fetch_vix_sentiment(return_raw_df: bool = False) -> dict:
+    """抓取 VIX 恐慌指數最新值與近 5 日變化（抓取 2 年以供情緒準確度回測共享）。"""
+    df = fetch_yahoo_history("^VIX", range_str="2y", interval="1d")
     if df.empty:
-        return {"value": None, "error": "無法取得 VIX 資料"}
+        out = {"value": None, "error": "無法取得 VIX 資料"}
+        if return_raw_df:
+            out["_raw_df"] = df
+        return out
 
     curr = float(df["Close"].iloc[-1])
     prev = float(df["Close"].iloc[-2]) if len(df) >= 2 else curr
@@ -409,7 +417,7 @@ def fetch_vix_sentiment() -> dict:
     # VIX -> 情緒分數（VIX 15 => 77.5, VIX 20 => 55, VIX 25 => 32.5, VIX 30 => 10）
     score = _clamp(100.0 - (curr - 10.0) * 4.5, 0.0, 100.0)
 
-    return {
+    out = {
         "value": _safe_round(curr, 2),
         "change": _safe_round(chg, 2),
         "change_pct": _safe_round(chg_pct, 2),
@@ -419,6 +427,9 @@ def fetch_vix_sentiment() -> dict:
         "score": _safe_round(score, 1),
         "error": None,
     }
+    if return_raw_df:
+        out["_raw_df"] = df
+    return out
 
 
 def _finmind_get(dataset: str, start_date: str, data_id: Optional[str] = None) -> pd.DataFrame:
@@ -444,7 +455,7 @@ def _finmind_get(dataset: str, start_date: str, data_id: Optional[str] = None) -
     return pd.DataFrame()
 
 
-def fetch_cnn_fear_greed() -> dict:
+def fetch_cnn_fear_greed(return_history: bool = False) -> dict:
     """取得 CNN Fear & Greed Index（優先 CNN 官方 JSON，備援 FinMind）。"""
     # 1. CNN 官方 API
     cnn_url = "https://production.dataviz.cnn.io/index/fearandgreed/graphdata"
@@ -463,7 +474,7 @@ def fetch_cnn_fear_greed() -> dict:
             if score is not None:
                 rating = str(fg.get("rating", "")).title()
                 ts = str(fg.get("timestamp", ""))[:10]
-                return {
+                out = {
                     "score": score,
                     "rating": rating,
                     "previous_close": _safe_round(fg.get("previous_close"), 1),
@@ -472,11 +483,20 @@ def fetch_cnn_fear_greed() -> dict:
                     "source": "CNN",
                     "error": None,
                 }
+                if return_history:
+                    hist_pts = data.get("fear_and_greed_historical", {}).get("data", [])
+                    rows = {}
+                    for pt in hist_pts:
+                        if pt.get("x") is not None and pt.get("y") is not None:
+                            dt = datetime.fromtimestamp(float(pt["x"]) / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
+                            rows[dt] = float(pt["y"])
+                    out["_history"] = pd.Series(rows, dtype=float).sort_index() if rows else pd.Series(dtype=float)
+                return out
     except Exception as e:
         print(f"⚠️ CNN Fear & Greed 直接抓取失敗: {e}")
 
     # 2. Fallback: FinMind CnnFearGreedIndex
-    sd = (datetime.now(TW_TZ) - timedelta(days=30)).strftime("%Y-%m-%d")
+    sd = (datetime.now(TW_TZ) - timedelta(days=540 if return_history else 30)).strftime("%Y-%m-%d")
     df = _finmind_get("CnnFearGreedIndex", start_date=sd)
     if not df.empty and "fear_greed" in df.columns:
         df = df.sort_values("date")
@@ -484,7 +504,7 @@ def fetch_cnn_fear_greed() -> dict:
         score = _safe_round(last["fear_greed"], 1)
         prev_score = _safe_round(df.iloc[-2]["fear_greed"], 1) if len(df) >= 2 else None
         if score is not None:
-            return {
+            out = {
                 "score": score,
                 "rating": str(last.get("fear_greed_emotion", "")).title(),
                 "previous_close": prev_score,
@@ -493,12 +513,21 @@ def fetch_cnn_fear_greed() -> dict:
                 "source": "FinMind",
                 "error": None,
             }
+            if return_history:
+                s = pd.to_numeric(df["fear_greed"], errors="coerce")
+                hs = pd.Series(s.values, index=df["date"].astype(str).values).dropna()
+                out["_history"] = hs[~hs.index.duplicated(keep="last")].sort_index()
+            return out
 
-    return {"score": None, "rating": None, "source": None, "error": "無法取得 CNN 恐慌貪婪指數"}
+    out = {"score": None, "rating": None, "source": None, "error": "無法取得 CNN 恐慌貪婪指數"}
+    if return_history:
+        out["_history"] = pd.Series(dtype=float)
+    return out
 
 
-def fetch_fred_latest(series_id: str, max_cache_age_days: int = 45) -> Optional[float]:
-    """讀取 FRED 最新數據（優先較快的 fredgraph.csv，次選 .txt，最後備援未過期的本地快取）。"""
+def fetch_fred_latest(series_id: str, max_cache_age_days: int = 45, return_history: bool = False):
+    """讀取 FRED 最新數據（優先較快的 fredgraph.csv，次選 .txt，最後備援未過期的本地快取）。
+    當 return_history=True 時回傳 (latest_val, history_series)。"""
     cache: dict = {}
     if MACRO_CACHE_PATH.exists():
         try:
@@ -507,30 +536,36 @@ def fetch_fred_latest(series_id: str, max_cache_age_days: int = 45) -> Optional[
             cache = {}
 
     now = datetime.now(TW_TZ)
+    lookback_days = 540 if return_history else 90
 
     # 1. 優先嘗試 FRED CSV 端點（比 .txt 更輕量且較不易 timeout）
-    csv_start = (now - timedelta(days=90)).strftime("%Y-%m-%d")
+    csv_start = (now - timedelta(days=lookback_days)).strftime("%Y-%m-%d")
     csv_url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}&cosd={csv_start}"
     try:
         resp = requests.get(csv_url, headers=YAHOO_HEADERS, timeout=10)
         if resp.status_code == 200 and "," in resp.text:
-            for line in reversed(resp.text.strip().splitlines()[1:]):
+            hist_rows: dict[str, float] = {}
+            for line in resp.text.strip().splitlines()[1:]:
                 parts = line.strip().split(",")
                 if len(parts) >= 2 and parts[1] not in ("", "."):
                     try:
-                        val = float(parts[1])
-                        cache[series_id] = {
-                            "value": val,
-                            "date": parts[0],
-                            "updated": now.isoformat(),
-                        }
-                        try:
-                            MACRO_CACHE_PATH.write_text(json.dumps(cache, indent=2), encoding="utf-8")
-                        except Exception:
-                            pass
-                        return val
+                        hist_rows[parts[0]] = float(parts[1])
                     except ValueError:
                         continue
+            if hist_rows:
+                hist_s = pd.Series(hist_rows, dtype=float).sort_index()
+                last_date = str(hist_s.index[-1])
+                val = float(hist_s.iloc[-1])
+                cache[series_id] = {
+                    "value": val,
+                    "date": last_date,
+                    "updated": now.isoformat(),
+                }
+                try:
+                    MACRO_CACHE_PATH.write_text(json.dumps(cache, indent=2), encoding="utf-8")
+                except Exception:
+                    pass
+                return (val, hist_s) if return_history else val
     except Exception as e:
         print(f"⚠️ FRED CSV {series_id} 抓取失敗: {e}")
 
@@ -539,20 +574,24 @@ def fetch_fred_latest(series_id: str, max_cache_age_days: int = 45) -> Optional[
     try:
         resp = requests.get(url, headers=YAHOO_HEADERS, timeout=10)
         if resp.status_code == 200:
-            for line in reversed(resp.text.strip().splitlines()):
+            hist_rows = {}
+            for line in resp.text.strip().splitlines():
                 m = re.search(r"(\d{4}-\d{2}-\d{2})\s+([\-\d\.]+)", line)
-                if m:
-                    val = float(m.group(2))
-                    cache[series_id] = {
-                        "value": val,
-                        "date": m.group(1),
-                        "updated": now.isoformat(),
-                    }
-                    try:
-                        MACRO_CACHE_PATH.write_text(json.dumps(cache, indent=2), encoding="utf-8")
-                    except Exception:
-                        pass
-                    return val
+                if m and (not return_history or m.group(1) >= csv_start):
+                    hist_rows[m.group(1)] = float(m.group(2))
+            if hist_rows:
+                hist_s = pd.Series(hist_rows, dtype=float).sort_index()
+                val = float(hist_s.iloc[-1])
+                cache[series_id] = {
+                    "value": val,
+                    "date": str(hist_s.index[-1]),
+                    "updated": now.isoformat(),
+                }
+                try:
+                    MACRO_CACHE_PATH.write_text(json.dumps(cache, indent=2), encoding="utf-8")
+                except Exception:
+                    pass
+                return (val, hist_s) if return_history else val
     except Exception as e:
         print(f"⚠️ FRED TXT {series_id} 抓取失敗: {e}")
 
@@ -562,11 +601,13 @@ def fetch_fred_latest(series_id: str, max_cache_age_days: int = 45) -> Optional[
         try:
             c_date = datetime.strptime(c_date_str, "%Y-%m-%d").replace(tzinfo=TW_TZ)
             if (now - c_date).days <= max_cache_age_days:
-                return _safe_round(cache[series_id].get("value"), 4)
+                v = _safe_round(cache[series_id].get("value"), 4)
+                return (v, pd.Series(dtype=float)) if return_history else v
             print(f"ℹ️ FRED {series_id} 快取過期 ({c_date_str})，本次不納入評分")
         except Exception:
-            return _safe_round(cache[series_id].get("value"), 4)
-    return None
+            v = _safe_round(cache[series_id].get("value"), 4)
+            return (v, pd.Series(dtype=float)) if return_history else v
+    return (None, pd.Series(dtype=float)) if return_history else None
 
 
 # ============================================================
@@ -580,17 +621,17 @@ def _percentile_rank(series: pd.Series, value: float) -> Optional[float]:
     return float((clean <= value).mean() * 100.0)
 
 
-def fetch_tw_chips_sentiment() -> dict:
+def fetch_tw_chips_sentiment(return_raw: bool = False) -> dict:
     """抓取台股整體三大法人買賣超、外資台指期未平倉、全市場融資餘額與融資維持率。
-    三大法人與期貨抓取近 1 年資料以計算動態百分位，避免固定門檻隨指數點位過時。"""
+    三大法人、期貨與融資抓取 540 日資料（供近 1 年回測進行嚴格因果 240 日滾動百分位，即時分數仍取近 240 日）。"""
     now = datetime.now(TW_TZ)
-    sd_1y = (now - timedelta(days=365)).strftime("%Y-%m-%d")
+    sd_540 = (now - timedelta(days=540)).strftime("%Y-%m-%d")
     sd_30d = (now - timedelta(days=30)).strftime("%Y-%m-%d")
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-        f_inst = ex.submit(_finmind_get, "TaiwanStockTotalInstitutionalInvestors", sd_1y)
-        f_fut = ex.submit(_finmind_get, "TaiwanFuturesInstitutionalInvestors", sd_1y, "TX")
-        f_margin = ex.submit(_finmind_get, "TaiwanStockTotalMarginPurchaseShortSale", sd_30d)
+        f_inst = ex.submit(_finmind_get, "TaiwanStockTotalInstitutionalInvestors", sd_540)
+        f_fut = ex.submit(_finmind_get, "TaiwanFuturesInstitutionalInvestors", sd_540, "TX")
+        f_margin = ex.submit(_finmind_get, "TaiwanStockTotalMarginPurchaseShortSale", sd_540)
         f_maint = ex.submit(_finmind_get, "TaiwanTotalExchangeMarginMaintenance", sd_30d)
 
         df_inst = f_inst.result()
@@ -634,7 +675,7 @@ def fetch_tw_chips_sentiment() -> dict:
         sum5_foreign = _safe_round(daily_foreign.tail(5).sum(), 2)
         sum5_trust = _safe_round(daily_trust.tail(5).sum(), 2)
         sum5_total = _safe_round(daily_total.tail(5).sum(), 2)
-        sum5_pct_1y = _safe_round(_percentile_rank(roll5_total, sum5_total), 1) if sum5_total is not None else None
+        sum5_pct_1y = _safe_round(_percentile_rank(roll5_total.tail(240), sum5_total), 1) if sum5_total is not None else None
 
         chips["institutional"] = {
             "date": latest_date,
@@ -672,7 +713,7 @@ def fetch_tw_chips_sentiment() -> dict:
             net_oi = int(by_date.iloc[-1])
             oi_change = int(by_date.iloc[-1] - by_date.iloc[-2]) if len(by_date) >= 2 else 0
             oi_change_5d = int(by_date.iloc[-1] - by_date.iloc[-6]) if len(by_date) >= 6 else oi_change
-            oi_pct_1y = _safe_round(_percentile_rank(by_date, float(net_oi)), 1)
+            oi_pct_1y = _safe_round(_percentile_rank(by_date.tail(240), float(net_oi)), 1)
 
             chips["futures_oi"] = {
                 "date": str(by_date.index[-1]),
@@ -741,6 +782,8 @@ def fetch_tw_chips_sentiment() -> dict:
         total_w = sum(w for _, w in sub_scores)
         chips["score"] = _safe_round(sum(s * w for s, w in sub_scores) / total_w, 1)
 
+    if return_raw:
+        chips["_raw"] = (df_inst, df_fut, df_margin)
     return chips
 
 
@@ -752,24 +795,35 @@ def analyze_market_sentiment(save_json: bool = True) -> dict:
     now = datetime.now(TW_TZ)
     timestamp_str = now.strftime("%Y-%m-%d %H:%M (UTC+8)")
 
-    # 並行抓取所有來源
+    # 並行抓取所有來源（保留原始歷史 DataFrame 供近一年準確度回測共享，避免重複請求）
     with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
-        idx_futs = {ex.submit(analyze_index_trend, meta): meta["symbol"] for meta in MONITORED_INDICES}
-        f_vix = ex.submit(fetch_vix_sentiment)
-        f_cnn = ex.submit(fetch_cnn_fear_greed)
-        f_hy = ex.submit(fetch_fred_latest, "BAMLH0A0HYM2")
+        idx_futs = {ex.submit(analyze_index_trend, meta, True): meta["symbol"] for meta in MONITORED_INDICES}
+        f_vix = ex.submit(fetch_vix_sentiment, True)
+        f_cnn = ex.submit(fetch_cnn_fear_greed, True)
+        f_hy = ex.submit(fetch_fred_latest, "BAMLH0A0HYM2", 45, True)
         f_spread = ex.submit(fetch_fred_latest, "T10Y2Y")
-        f_chips = ex.submit(fetch_tw_chips_sentiment)
+        f_chips = ex.submit(fetch_tw_chips_sentiment, True)
 
         idx_results_map = {}
+        raw_indices_dfs: dict[str, pd.DataFrame] = {}
         for fut, sym in idx_futs.items():
-            idx_results_map[sym] = fut.result()
+            res_i = fut.result()
+            raw_df = res_i.pop("_raw_df", None)
+            if raw_df is not None and not raw_df.empty:
+                raw_indices_dfs[sym] = raw_df
+            idx_results_map[sym] = res_i
 
         vix = f_vix.result()
+        raw_vix_df = vix.pop("_raw_df", None)
+
         cnn = f_cnn.result()
-        hy_spread = f_hy.result()
+        raw_cnn_hist = cnn.pop("_history", None)
+
+        hy_spread, raw_hy_hist = f_hy.result()
         yield_spread = f_spread.result()
+
         tw_chips = f_chips.result()
+        raw_chips_tuple = tw_chips.pop("_raw", None)
 
     indices = [idx_results_map[m["symbol"]] for m in MONITORED_INDICES]
 
@@ -902,6 +956,21 @@ def analyze_market_sentiment(save_json: bool = True) -> dict:
             print(f"💾 已寫入市場情緒報告：{SENTIMENT_JSON_PATH}")
         except Exception as e:
             print(f"⚠️ 寫入 {SENTIMENT_JSON_PATH} 失敗: {e}")
+
+        # 同步利用已抓取的歷史序列產出近一年情緒準確度回測（不重複打 API）
+        try:
+            from sentiment_backtest import run_sentiment_backtest
+
+            run_sentiment_backtest(
+                save_json=True,
+                indices_dfs=raw_indices_dfs,
+                vix_df=raw_vix_df,
+                cnn_series=raw_cnn_hist,
+                hy_series=raw_hy_hist,
+                chips_raw=raw_chips_tuple,
+            )
+        except Exception as e:
+            print(f"⚠️ 產生近一年情緒準確度回測失敗: {e}")
 
     return result
 
