@@ -401,8 +401,9 @@ def render_sentiment_section(sentiment: dict) -> str:
             ✅ 目前無重大均線突破／跌破或極端情緒警報，大盤依既有趨勢運行。
         </div>"""
 
-    # 2) 大盤均線與技術分析總覽表（點擊展開互動式 K 線圖）
+    # 2) 大盤均線與技術分析總覽表（桌機表格＋手機原生卡片，點擊皆可展開互動式 K 線圖）
     ma_rows = ""
+    ma_mobile_cards = ""
     index_chart_data: dict = {}
     for idx_i, idx in enumerate(indices):
         chart_key = f"idx_{idx_i}"
@@ -412,6 +413,13 @@ def render_sentiment_section(sentiment: dict) -> str:
                 <td><strong>{idx.get('name', '')}</strong><div class="sym-sub">{idx.get('symbol', '')}</div></td>
                 <td colspan="13" style="color:#8b949e;">暫無資料（{idx.get('error')}）</td>
             </tr>"""
+            ma_mobile_cards += f"""
+            <div class="idx-m-card">
+                <div class="idx-m-head">
+                    <div><strong>{idx.get('name', '')}</strong> <span class="sym-sub">{idx.get('symbol', '')}</span></div>
+                    <span class="muted" style="font-size:0.8rem;">暫無資料</span>
+                </div>
+            </div>"""
             continue
 
         chg_pct = idx.get("change_pct") or 0.0
@@ -427,19 +435,24 @@ def render_sentiment_section(sentiment: dict) -> str:
             trend_cls = "badge-neutral"
 
         ma_cells = ""
+        ma_m_pills = ""
         ma_map = idx.get("ma", {})
+        ma_short_labels = {"MA5": "5日", "MA20": "月線", "MA60": "季線", "MA120": "半年", "MA240": "年線"}
         for key in ["MA5", "MA20", "MA60", "MA120", "MA240"]:
             info = ma_map.get(key, {})
             val = info.get("value")
             above = info.get("above")
             bias = info.get("bias_pct")
+            s_lbl = ma_short_labels[key]
             if val is None:
                 ma_cells += "<td class='num-cell muted'>—</td>"
+                ma_m_pills += f"<div class='idx-m-pill'><span class='idx-m-plbl'>{s_lbl}</span><strong class='muted'>—</strong></div>"
             else:
                 dot = "▲" if above else "▼"
                 c_cls = "ma-above" if above else "ma-below"
                 b_txt = f"{bias:+.1f}%" if bias is not None else ""
                 ma_cells += f"<td class='num-cell'><span class='{c_cls}'>{dot} {val:,.0f}</span><div class='bias-sub'>{b_txt}</div></td>"
+                ma_m_pills += f"<div class='idx-m-pill'><span class='idx-m-plbl'>{s_lbl}</span><strong class='{c_cls}'>{dot}{b_txt}</strong><span class='idx-m-pval'>{val:,.0f}</span></div>"
 
         # 技術指標細項（MACD / KD / 布林 / 支撐壓力 / 量價 / 背離）
         ta = idx.get("ta", {})
@@ -529,6 +542,46 @@ def render_sentiment_section(sentiment: dict) -> str:
                 <div id="chart-box-{chart_key}" class="idx-chart-box"></div>
             </td>
         </tr>"""
+
+        kd_m_txt = f"<span class='{'ma-above' if k_v >= d_v else 'ma-below'}'>{k_v:.0f}/{d_v:.0f}</span> ({kd.get('zone', '')})" if (k_v is not None and d_v is not None) else "—"
+        bb_m_txt = f"<span class='{bb_cls}'>{bb_status}</span> (%B {pct_b:.2f})" if pct_b is not None else bb_status
+        ma_mobile_cards += f"""
+        <div class="idx-m-card">
+            <div class="idx-m-head" onclick="toggleMobileIndexChart('{chart_key}')">
+                <div class="idx-m-title-wrap">
+                    <div class="idx-m-name-row">
+                        <strong>{idx['name']}</strong>
+                        <span class="trend-badge {trend_cls}">{trend_txt}</span>
+                    </div>
+                    <div class="sym-sub">{idx['symbol']}</div>
+                </div>
+                <div class="idx-m-price-wrap">
+                    <div class="idx-m-close">{idx['close']:,.2f}</div>
+                    <div class="idx-m-chg" style="color:{chg_color};">{chg_sign}{chg_pct:.2f}% <span class="expand-arrow" id="m-arrow-{chart_key}">▼</span></div>
+                </div>
+            </div>
+            <div class="idx-m-ma-grid">
+                {ma_m_pills}
+            </div>
+            <div class="idx-m-ta-grid">
+                <div><span>RSI14</span><strong>{rsi_str}</strong></div>
+                <div><span>MACD</span><strong class="{macd_cls}">{macd_status}</strong></div>
+                <div><span>KD</span><strong>{kd_m_txt}</strong></div>
+                <div><span>布林</span><strong>{bb_m_txt}</strong></div>
+                <div class="idx-m-sr"><span>波段壓／撐</span><strong><span class="ma-below">{res_txt}</span> · <span class="ma-above">{sup_txt}</span></strong></div>
+            </div>
+            {f"<div class='idx-m-sigs'>{sig_badges}</div>" if idx_sigs else ""}
+            <button type="button" class="idx-m-toggle-btn" id="m-btn-{chart_key}" onclick="toggleMobileIndexChart('{chart_key}')">📈 展開互動 K 線圖</button>
+            <div id="m-chart-drawer-{chart_key}" class="idx-m-drawer" style="display:none;">
+                <div class="ta-drawer-bar">
+                    <span><b>MACD</b>：{dif_txt}</span>
+                    <span><b>布林</b>：{bb_range_txt}（帶寬 {bw_txt}）</span>
+                    <span><b>量比</b>：{vol_txt}</span>
+                    {f"<div class='ta-div-row'>{div_html}</div>" if div_html else ""}
+                </div>
+                <div id="m-chart-box-{chart_key}" class="idx-chart-box idx-m-chart-box"></div>
+            </div>
+        </div>"""
 
     # 3) 情緒細項與台股籌碼卡片
     detail_cards = ""
@@ -649,8 +702,8 @@ def render_sentiment_section(sentiment: dict) -> str:
             {detail_cards}
         </div>
 
-        <div class="ma-table-hint">💡 點擊下方任一指數列，即可展開互動式 K 線圖（疊加 MA5～MA240、布林通道、成交量與技術分析明細）</div>
-        <div class="ma-table-wrap">
+        <div class="ma-table-hint">💡 點擊下方任一指數即可展開互動式 K 線圖（疊加 MA5～MA240、布林通道、成交量與技術分析明細）</div>
+        <div class="ma-table-wrap desktop-only">
             <table class="ma-table">
                 <thead>
                     <tr>
@@ -674,6 +727,9 @@ def render_sentiment_section(sentiment: dict) -> str:
                     {ma_rows}
                 </tbody>
             </table>
+        </div>
+        <div class="idx-mobile-list mobile-only">
+            {ma_mobile_cards}
         </div>
         <script>
         window.__INDEX_CHART_DATA__ = {json.dumps(index_chart_data, ensure_ascii=False)};
@@ -765,22 +821,24 @@ def render_accuracy_tab(backtest: dict) -> str:
                 <div id="bt-score-chart" class="bt-chart-box" style="height:210px;"></div>
             </div>
 
-            <!-- 五級情緒區間回測績效（圖表 + 表格） -->
+            <!-- 五級情緒區間回測績效（圖表 + 桌機表格 / 手機卡片） -->
             <div class="section-header">
                 <span class="section-title" id="bt-zone-title">📊 五級情緒區間未來報酬與勝率分佈</span>
             </div>
             <div class="bt-zone-bars-card" id="bt-zone-bars"></div>
-            <div class="ma-table-wrap">
+            <div class="ma-table-wrap desktop-only">
                 <table class="ma-table bt-table" id="bt-zone-table"></table>
             </div>
+            <div class="bt-mobile-cards mobile-only" id="bt-zone-cards"></div>
 
             <!-- 三大子維度拆解：誰最準？ -->
             <div class="section-header">
                 <span class="section-title">🔬 三大子維度準確度拆解（全球情緒 vs 大盤趨勢 vs 台股籌碼）</span>
             </div>
-            <div class="ma-table-wrap">
+            <div class="ma-table-wrap desktop-only">
                 <table class="ma-table bt-table" id="bt-sub-table"></table>
             </div>
+            <div class="bt-mobile-cards mobile-only" id="bt-sub-cards"></div>
 
             <!-- 獨立波段事件實測紀錄 -->
             <div class="section-header" style="justify-content:space-between;flex-wrap:wrap;gap:0.6rem;">
@@ -792,9 +850,10 @@ def render_accuracy_tab(backtest: dict) -> str:
                 </div>
             </div>
             <div class="bt-event-summary" id="bt-event-summary"></div>
-            <div class="ma-table-wrap">
+            <div class="ma-table-wrap desktop-only">
                 <table class="ma-table bt-table" id="bt-event-table"></table>
             </div>
+            <div class="bt-mobile-cards mobile-only" id="bt-event-cards"></div>
 
             <!-- 近一年配置策略實測 -->
             <div class="section-header">
@@ -1112,19 +1171,302 @@ ACCURACY_TAB_CSS = """
         }
         .bt-method-box strong { color: #c9d1d9; }
 
+        /* ── 響應式顯示控制與手機原生卡片 ── */
+        html, body { overflow-x: clip; }
+        button, a { touch-action: manipulation; }
+        .desktop-only { display: block; }
+        .mobile-only { display: none; }
+
+        /* ── 手機版大盤技術卡片 ── */
+        .idx-mobile-list {
+            display: none;
+            flex-direction: column;
+            gap: 0.85rem;
+            margin-bottom: 1.5rem;
+        }
+        .idx-m-card {
+            background: #161b22;
+            border: 1px solid #30363d;
+            border-radius: 12px;
+            overflow: hidden;
+        }
+        .idx-m-head {
+            display: flex;
+            justify-content: space-between;
+            align-items: flex-start;
+            gap: 0.7rem;
+            padding: 0.9rem 0.95rem 0.65rem;
+            cursor: pointer;
+            -webkit-tap-highlight-color: transparent;
+        }
+        .idx-m-name-row { display: flex; align-items: center; gap: 0.45rem; flex-wrap: wrap; }
+        .idx-m-name-row strong { font-size: 1rem; color: #f0f6fc; }
+        .idx-m-price-wrap { text-align: right; flex-shrink: 0; }
+        .idx-m-close { font-size: 1.08rem; font-weight: 700; color: #f0f6fc; line-height: 1.2; }
+        .idx-m-chg { font-size: 0.8rem; font-weight: 600; margin-top: 2px; }
+        .idx-m-ma-grid {
+            display: grid;
+            grid-template-columns: repeat(5, 1fr);
+            gap: 0.32rem;
+            padding: 0 0.85rem 0.65rem;
+        }
+        .idx-m-pill {
+            background: #0d1117;
+            border: 1px solid #21262d;
+            border-radius: 7px;
+            padding: 0.35rem 0.2rem;
+            text-align: center;
+            display: flex;
+            flex-direction: column;
+            gap: 1px;
+        }
+        .idx-m-plbl { font-size: 0.66rem; color: #8b949e; }
+        .idx-m-pill strong { font-size: 0.72rem; line-height: 1.2; }
+        .idx-m-pval { font-size: 0.64rem; color: #6e7681; }
+        .idx-m-ta-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 0.4rem 0.65rem;
+            padding: 0.55rem 0.85rem;
+            border-top: 1px solid #21262d;
+            background: rgba(13, 17, 23, 0.45);
+            font-size: 0.78rem;
+        }
+        .idx-m-ta-grid > div {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 0.4rem;
+        }
+        .idx-m-ta-grid span { color: #8b949e; font-size: 0.72rem; }
+        .idx-m-ta-grid strong { color: #e6edf3; font-weight: 600; text-align: right; }
+        .idx-m-sr { grid-column: 1 / -1; border-top: 1px dashed #21262d; padding-top: 0.35rem; }
+        .idx-m-sigs {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.35rem;
+            padding: 0.45rem 0.85rem 0.55rem;
+            border-top: 1px solid #21262d;
+        }
+        .idx-m-toggle-btn {
+            appearance: none;
+            width: 100%;
+            border: none;
+            border-top: 1px solid #21262d;
+            background: rgba(96, 165, 250, 0.08);
+            color: #93c5fd;
+            font-family: inherit;
+            font-size: 0.82rem;
+            font-weight: 600;
+            padding: 0.62rem 0.9rem;
+            cursor: pointer;
+            transition: background 0.16s;
+        }
+        .idx-m-toggle-btn:active { background: rgba(96, 165, 250, 0.18); }
+        .idx-m-drawer { border-top: 1px solid #21262d; background: #0d1117; }
+        .idx-m-chart-box { height: 270px; }
+
+        /* ── 手機版回測卡片列表 ── */
+        .bt-mobile-cards {
+            display: none;
+            flex-direction: column;
+            gap: 0.75rem;
+            margin-bottom: 1.5rem;
+        }
+        .bt-m-card {
+            background: #161b22;
+            border: 1px solid #30363d;
+            border-radius: 12px;
+            padding: 0.9rem 0.95rem;
+            display: flex;
+            flex-direction: column;
+            gap: 0.55rem;
+        }
+        .bt-m-card.base-card { border-color: rgba(96, 165, 250, 0.45); background: rgba(96, 165, 250, 0.06); }
+        .bt-m-head {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 0.5rem;
+            flex-wrap: wrap;
+        }
+        .bt-m-title { font-size: 0.92rem; font-weight: 700; color: #f0f6fc; }
+        .bt-m-sub { font-size: 0.74rem; color: #8b949e; }
+        .bt-m-grid4 {
+            display: grid;
+            grid-template-columns: repeat(4, 1fr);
+            gap: 0.35rem;
+        }
+        .bt-m-cell {
+            background: #0d1117;
+            border: 1px solid #21262d;
+            border-radius: 7px;
+            padding: 0.4rem 0.25rem;
+            text-align: center;
+        }
+        .bt-m-cell.active { border-color: #60a5fa; background: rgba(96, 165, 250, 0.1); }
+        .bt-m-cell span { display: block; font-size: 0.66rem; color: #8b949e; }
+        .bt-m-cell strong { display: block; font-size: 0.8rem; margin: 1px 0; }
+        .bt-m-cell small { display: block; font-size: 0.64rem; color: #8b949e; }
+        .bt-m-grid2 {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 0.5rem;
+        }
+        .bt-m-box {
+            background: #0d1117;
+            border: 1px solid #21262d;
+            border-radius: 8px;
+            padding: 0.5rem 0.65rem;
+            font-size: 0.76rem;
+            line-height: 1.5;
+        }
+        .bt-m-box-lbl { font-size: 0.7rem; color: #8b949e; font-weight: 600; margin-bottom: 2px; }
+        .bt-m-foot {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 0.4rem;
+            font-size: 0.75rem;
+            color: #8b949e;
+            padding-top: 0.35rem;
+            border-top: 1px solid #21262d;
+        }
+        .bt-m-more-btn {
+            appearance: none;
+            width: 100%;
+            background: #161b22;
+            border: 1px solid #30363d;
+            border-radius: 10px;
+            color: #93c5fd;
+            font-family: inherit;
+            font-size: 0.84rem;
+            font-weight: 600;
+            padding: 0.7rem;
+            cursor: pointer;
+        }
+
         @media (max-width: 960px) {
             .bt-verdict-grid, .bt-strat-grid { grid-template-columns: 1fr; }
         }
         @media (max-width: 768px) {
-            .bt-zbar-row { grid-template-columns: 125px 1fr 130px; gap: 0.5rem; font-size: 0.78rem; }
-            .portal-tab-btn { padding: 0.78rem 0.9rem; font-size: 0.86rem; }
+            .desktop-only { display: none !important; }
+            .mobile-only { display: block; }
+            .idx-mobile-list.mobile-only,
+            .bt-mobile-cards.mobile-only { display: flex; }
+
+            header { padding: 1.15rem 1rem 0.95rem; }
+            .logo { font-size: 1.65rem; letter-spacing: -0.8px; margin-bottom: 0.2rem; }
+            .subtitle { font-size: 0.82rem; }
+            .updated { margin-top: 0.65rem; padding: 0.28rem 0.85rem; font-size: 0.76rem; }
+            .refresh-btn, .analyze-btn { margin-top: 0.55rem; margin-left: 0.25rem; padding: 0.35rem 0.85rem; font-size: 0.78rem; }
+
+            .portal-nav-inner { padding: 0 0.4rem; gap: 0; }
+            .portal-tab-btn {
+                flex: 1;
+                justify-content: center;
+                padding: 0.78rem 0.45rem;
+                font-size: 0.86rem;
+                min-height: 46px;
+            }
+            main { padding: 1.05rem 0.75rem 2rem; }
+            .section-header { margin: 1.4rem 0 0.85rem; padding-bottom: 0.55rem; }
+            .section-title { font-size: 0.96rem; }
+
+            .sentiment-hero { grid-template-columns: 1fr; gap: 0.85rem; margin-bottom: 0.9rem; }
+            .sentiment-gauge-card, .sentiment-subs-card { padding: 1.05rem; }
+            .gauge-top { flex-wrap: wrap; gap: 0.65rem; margin-bottom: 0.9rem; }
+            .gauge-emoji { font-size: 2.1rem; }
+            .gauge-score { font-size: 1.75rem; }
+            .gauge-level { font-size: 0.92rem; }
+            .gauge-bt-link { width: 100%; text-align: center; padding: 0.52rem 0.85rem; font-size: 0.84rem; }
+            .gauge-ticks { font-size: 0.65rem; }
+
+            .alerts-box { padding: 0.9rem; margin-bottom: 0.9rem; }
+            .alerts-grid { grid-template-columns: 1fr; gap: 0.6rem; }
+            .alert-pill { padding: 0.65rem 0.85rem; }
+
+            .sentiment-mini-grid { grid-template-columns: 1fr 1fr; gap: 0.6rem; margin-bottom: 1rem; }
+            .sentiment-mini-card { padding: 0.85rem 0.78rem; }
+            .mini-label { font-size: 0.72rem; }
+            .mini-val { font-size: 1.15rem; }
+            .mini-sub { font-size: 0.7rem; line-height: 1.4; }
+
+            .index-grid { grid-template-columns: 1fr 1fr; gap: 0.6rem; }
+            .index-card { padding: 0.95rem 0.7rem; }
+            .index-name { font-size: 0.78rem; margin-bottom: 0.3rem; }
+            .index-price { font-size: 1.12rem; }
+            .index-price .unit { font-size: 0.72rem; }
+            .index-change { font-size: 0.78rem; }
+
+            .report-grid { grid-template-columns: 1fr; gap: 0.7rem; }
+            .card {
+                flex-direction: row;
+                align-items: center;
+                gap: 0.85rem;
+                padding: 0.95rem 1rem;
+            }
+            .card-icon { font-size: 1.65rem; margin-bottom: 0; }
+            .card-title { font-size: 1rem; margin-bottom: 0.15rem; }
+            .card-date { font-size: 0.78rem; margin-left: auto; white-space: nowrap; }
+
+            .ma-table-hint { font-size: 0.76rem; }
+            .ta-drawer-bar { padding: 0.65rem 0.85rem; gap: 0.35rem 0.9rem; font-size: 0.75rem; }
+
+            /* ── 回測分頁手機排版 ── */
+            .bt-toolbar { gap: 0.75rem; margin-bottom: 1rem; padding-bottom: 0.8rem; }
+            .bt-title { font-size: 1.12rem; }
+            .bt-subtitle { font-size: 0.78rem; line-height: 1.55; }
+            .bt-toolbar-controls { width: 100%; flex-direction: column; align-items: stretch; gap: 0.5rem; }
+            .bt-seg-group { width: 100%; display: flex; }
+            .bt-seg-btn { flex: 1; text-align: center; padding: 0.48rem 0.35rem; font-size: 0.8rem; min-height: 38px; }
+
+            .bt-verdict-grid { gap: 0.85rem; margin-bottom: 1.25rem; }
+            .bt-verdict-card { padding: 1rem; gap: 0.6rem; }
+            .bt-vc-head { flex-wrap: wrap; }
+            .bt-vc-q { font-size: 0.84rem; }
+            .bt-vc-headline { font-size: 0.95rem; }
+            .bt-kpi { padding: 0.55rem 0.6rem; }
+            .bt-kpi-val { font-size: 1.1rem; }
+            .bt-kpi-sub { font-size: 0.68rem; }
+
+            .bt-chart-toggles { width: 100%; font-size: 0.78rem; gap: 0.8rem; }
+            .bt-chart-hud { padding: 0.6rem 0.75rem; font-size: 0.75rem; gap: 0.3rem 0.75rem; line-height: 1.45; }
+            .bt-chart-label { padding: 0.35rem 0.75rem; font-size: 0.7rem; }
+            .bt-chart-card { margin-bottom: 1.3rem; }
+
+            .bt-zone-bars-card { padding: 0.9rem; gap: 0.8rem; }
+            .bt-zbar-row {
+                grid-template-columns: 1fr auto;
+                gap: 0.3rem 0.5rem;
+                font-size: 0.8rem;
+            }
+            .bt-zbar-track { grid-column: 1 / -1; height: 18px; order: 3; }
+            .bt-zbar-meta { font-size: 0.78rem; }
+
+            .bt-event-summary { grid-template-columns: 1fr 1fr; gap: 0.55rem; }
+            .bt-ev-card { padding: 0.72rem 0.78rem; }
+            .bt-ev-card-title { font-size: 0.78rem; }
+            .bt-ev-card-nums { font-size: 0.72rem; }
+
+            .bt-strat-grid { gap: 0.8rem; margin-bottom: 1.3rem; }
+            .bt-strat-card { padding: 1rem; }
+            .bt-strat-ret { font-size: 1.45rem; }
+            .bt-method-box { padding: 0.95rem; font-size: 0.76rem; }
+
+            footer { padding: 2.2rem 1rem; margin-top: 2rem; font-size: 0.78rem; }
+        }
+        @media (max-width: 360px) {
+            .sentiment-mini-grid, .index-grid, .bt-event-summary { grid-template-columns: 1fr; }
+            .idx-m-ma-grid { grid-template-columns: repeat(3, 1fr); }
         }
 """
 
 
 ACCURACY_TAB_SCRIPT = r"""
     // ── 分頁切換（即時儀表板 / 情緒準確度回測）──
-    let _btState = { bench: null, horizon: '20', eventFilter: 'all', rendered: false };
+    let _btState = { bench: null, horizon: '20', eventFilter: 'all', showAllEventsMobile: false, rendered: false };
     let _btPriceChart = null;
     let _btScoreChart = null;
     let _btResizeObs = null;
@@ -1216,6 +1558,7 @@ ACCURACY_TAB_SCRIPT = r"""
         document.querySelectorAll('#bt-event-filter .bt-seg-btn').forEach(btn => {
             btn.onclick = () => {
                 _btState.eventFilter = btn.dataset.ev;
+                _btState.showAllEventsMobile = false;
                 document.querySelectorAll('#bt-event-filter .bt-seg-btn').forEach(x => x.classList.toggle('active', x.dataset.ev === _btState.eventFilter));
                 const b = data.benchmarks[_btState.bench];
                 if (b) renderBacktestEvents(b);
@@ -1471,6 +1814,33 @@ ACCURACY_TAB_SCRIPT = r"""
                 `).join('')}
             </tbody>
         `;
+
+        // 手機版原生五級區間卡片
+        const mCards = document.getElementById('bt-zone-cards');
+        if (mCards) {
+            mCards.innerHTML = rows.map(r => {
+                const badgeCls = r.note.includes('續跌') || r.note.includes('拉回') ? 'badge-bear' : (r.note.includes('走揚') || r.note.includes('反彈') ? 'badge-bull' : 'badge-neutral');
+                const cells = ['5', '10', '20', '60'].map(k => {
+                    const sh = r.horizons[k] || {};
+                    const active = k === h ? ' active' : '';
+                    return `<div class="bt-m-cell${active}">
+                        <span>+${k}日</span>
+                        <strong style="color:${_retColor(sh.avg)}">${_fmtPct(sh.avg)}</strong>
+                        <small>漲 ${_fmtRate(sh.up_rate)}</small>
+                    </div>`;
+                }).join('');
+                return `<div class="bt-m-card${r.isBase ? ' base-card' : ''}">
+                    <div class="bt-m-head">
+                        <div>
+                            <div class="bt-m-title" style="color:${r.color};">${r.emoji} ${r.label}</div>
+                            <div class="bt-m-sub">${r.range} ｜ ${r.days} 天 (${r.pct_days}%)</div>
+                        </div>
+                        <span class="trend-badge ${badgeCls}">${r.note}</span>
+                    </div>
+                    <div class="bt-m-grid4">${cells}</div>
+                </div>`;
+            }).join('');
+        }
     }
 
     function renderSubAttribution(b) {
@@ -1507,6 +1877,39 @@ ACCURACY_TAB_SCRIPT = r"""
                 `).join('')}
             </tbody>
         `;
+
+        // 手機版子維度卡片
+        const mSub = document.getElementById('bt-sub-cards');
+        if (mSub) {
+            mSub.innerHTML = subs.map(s => {
+                const spTxt = (s.spearman_20 !== null && s.spearman_20 !== undefined) ? (s.spearman_20 > 0 ? '+' : '') + s.spearman_20.toFixed(3) : '—';
+                return `<div class="bt-m-card${s.key === 'overall' ? ' base-card' : ''}">
+                    <div class="bt-m-head">
+                        <div>
+                            <div class="bt-m-title">${s.label}</div>
+                            <div class="bt-m-sub">權重 ${s.weight}</div>
+                        </div>
+                        <span class="trend-badge ${(s.mom_acc_20 ?? 0) >= 55 ? 'badge-bull' : 'badge-neutral'}">20日順勢 ${_fmtRate(s.mom_acc_20)}</span>
+                    </div>
+                    <div class="bt-m-grid2">
+                        <div class="bt-m-box">
+                            <div class="bt-m-box-lbl">😰 恐慌 (&lt;45 · ${s.fear_days}天)</div>
+                            <div>+5日：<strong style="color:${_retColor(s.fear_avg_5)}">${_fmtPct(s.fear_avg_5)}</strong> (跌 ${_fmtRate(s.fear_down_5)})</div>
+                            <div>+20日：<strong style="color:${_retColor(s.fear_avg_20)}">${_fmtPct(s.fear_avg_20)}</strong> (跌 ${_fmtRate(s.fear_down_20)})</div>
+                        </div>
+                        <div class="bt-m-box">
+                            <div class="bt-m-box-lbl">😊 樂觀 (&gt;55 · ${s.opt_days}天)</div>
+                            <div>+5日：<strong style="color:${_retColor(s.opt_avg_5)}">${_fmtPct(s.opt_avg_5)}</strong> (漲 ${_fmtRate(s.opt_up_5)})</div>
+                            <div>+20日：<strong style="color:${_retColor(s.opt_avg_20)}">${_fmtPct(s.opt_avg_20)}</strong> (漲 ${_fmtRate(s.opt_up_20)})</div>
+                        </div>
+                    </div>
+                    <div class="bt-m-foot">
+                        <span>5日順勢準確率：<strong>${_fmtRate(s.mom_acc_5)}</strong></span>
+                        <span>20日相關：<strong style="color:${_retColor(s.spearman_20)}">${spTxt}</strong></span>
+                    </div>
+                </div>`;
+            }).join('');
+        }
     }
 
     function renderBacktestEvents(b) {
@@ -1532,8 +1935,10 @@ ACCURACY_TAB_SCRIPT = r"""
 
         if (!tbl) return;
         const filtered = (ev.list || []).filter(item => _btState.eventFilter === 'all' || item.direction === _btState.eventFilter);
+        const mEv = document.getElementById('bt-event-cards');
         if (!filtered.length) {
             tbl.innerHTML = `<tbody><tr><td style="text-align:center;padding:2rem;color:#8b949e;">此篩選條件下近一年無觸發事件</td></tr></tbody>`;
+            if (mEv) mEv.innerHTML = `<div class="bt-m-card" style="text-align:center;color:#8b949e;">此篩選條件下近一年無觸發事件</div>`;
             return;
         }
         tbl.innerHTML = `
@@ -1577,6 +1982,55 @@ ACCURACY_TAB_SCRIPT = r"""
                 }).join('')}
             </tbody>
         `;
+
+        // 手機版事件卡片（預設先顯示最近 8 筆，可一鍵展開全部）
+        if (mEv) {
+            const limit = _btState.showAllEventsMobile ? filtered.length : 8;
+            const visibleList = filtered.slice(0, limit);
+            let cardsHtml = visibleList.map(e => {
+                const isFear = e.direction === 'fear';
+                const typeBadge = `<span class="sig-chip ${isFear ? 'sig-bear' : 'sig-bull'}">${e.label}</span>`;
+                let verdictTag = `<span class="muted" style="font-size:0.74rem;">⏳ 未滿20日</span>`;
+                if (e.momentum_hit_20 === true) {
+                    verdictTag = `<span class="trend-badge badge-bull">✅ ${isFear ? '真的跌' : '真的漲'}</span>`;
+                } else if (e.momentum_hit_20 === false) {
+                    verdictTag = `<span class="trend-badge badge-bear">↩️ ${isFear ? '反而漲' : '反而跌'}</span>`;
+                }
+                const hlShort = (e.max_gain_20 !== null && e.max_dd_20 !== null)
+                    ? `<span style="color:#3fb950;">${_fmtPct(e.max_gain_20)}</span><small style="color:#f85149;">${_fmtPct(e.max_dd_20)}</small>`
+                    : '<strong>—</strong>';
+                return `<div class="bt-m-card">
+                    <div class="bt-m-head">
+                        <div style="display:flex;align-items:center;gap:0.4rem;flex-wrap:wrap;">
+                            <strong style="font-size:0.88rem;color:#f0f6fc;">${e.date}</strong>
+                            ${typeBadge}
+                        </div>
+                        <span style="color:${_scoreColor(e.score)};font-weight:700;font-size:0.9rem;">${e.score} 分</span>
+                    </div>
+                    <div class="bt-m-head" style="font-size:0.76rem;color:#8b949e;">
+                        <span>收盤 ${Number(e.close).toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 })}</span>
+                        ${verdictTag}
+                    </div>
+                    <div class="bt-m-grid4">
+                        <div class="bt-m-cell"><span>+5日</span><strong style="color:${_retColor(e.fwd_5)}">${_fmtPct(e.fwd_5)}</strong></div>
+                        <div class="bt-m-cell"><span>+10日</span><strong style="color:${_retColor(e.fwd_10)}">${_fmtPct(e.fwd_10)}</strong></div>
+                        <div class="bt-m-cell"><span>+20日</span><strong style="color:${_retColor(e.fwd_20)}">${_fmtPct(e.fwd_20)}</strong></div>
+                        <div class="bt-m-cell"><span>20日高低</span>${hlShort}</div>
+                    </div>
+                </div>`;
+            }).join('');
+            if (filtered.length > limit) {
+                cardsHtml += `<button type="button" class="bt-m-more-btn" id="bt-ev-more-btn">展開全部 ${filtered.length} 筆觸發事件 ▼</button>`;
+            }
+            mEv.innerHTML = cardsHtml;
+            const moreBtn = document.getElementById('bt-ev-more-btn');
+            if (moreBtn) {
+                moreBtn.onclick = () => {
+                    _btState.showAllEventsMobile = true;
+                    renderBacktestEvents(b);
+                };
+            }
+        }
     }
 
     function renderStrategies(b) {
@@ -1644,18 +2098,26 @@ ACCURACY_TAB_SCRIPT = r"""
         const byDate = {};
         seriesData.forEach(d => { byDate[d.date] = d; });
 
+        const isMobile = window.innerWidth <= 768;
+        const pHeight = isMobile ? 210 : 260;
+        const sHeight = isMobile ? 165 : 210;
+        pBox.style.height = pHeight + 'px';
+        sBox.style.height = sHeight + 'px';
+
         const width = pBox.clientWidth || pBox.parentElement.clientWidth || 760;
         const commonOpts = {
             width,
-            layout: { background: { type: 'solid', color: '#131722' }, textColor: '#9ca3af' },
+            layout: { background: { type: 'solid', color: '#131722' }, textColor: '#9ca3af', fontSize: isMobile ? 10 : 12 },
             grid: { vertLines: { color: '#1e2130' }, horzLines: { color: '#1e2130' } },
             crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
+            handleScroll: { mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: false },
+            handleScale: { axisPressedMouseMove: true, mouseWheel: true, pinch: true },
             timeScale: { borderColor: '#2d3250', timeVisible: false },
             rightPriceScale: { borderColor: '#2d3250' },
         };
 
-        _btPriceChart = LightweightCharts.createChart(pBox, { ...commonOpts, height: 260 });
-        _btScoreChart = LightweightCharts.createChart(sBox, { ...commonOpts, height: 210 });
+        _btPriceChart = LightweightCharts.createChart(pBox, { ...commonOpts, height: pHeight });
+        _btScoreChart = LightweightCharts.createChart(sBox, { ...commonOpts, height: sHeight });
 
         const priceSeries = _btPriceChart.addSeries(LightweightCharts.AreaSeries, {
             lineColor: '#60a5fa',
@@ -1763,6 +2225,24 @@ ACCURACY_TAB_SCRIPT = r"""
         });
         _btResizeObs.observe(pBox);
     }
+
+    let _btResizeTimer = null;
+    window.addEventListener('resize', () => {
+        if (!_btState.rendered) return;
+        clearTimeout(_btResizeTimer);
+        _btResizeTimer = setTimeout(() => {
+            const pBox = document.getElementById('bt-price-chart');
+            const sBox = document.getElementById('bt-score-chart');
+            if (!pBox || !sBox || pBox.clientWidth === 0) return;
+            const isMobile = window.innerWidth <= 768;
+            const pH = isMobile ? 210 : 260;
+            const sH = isMobile ? 165 : 210;
+            pBox.style.height = pH + 'px';
+            sBox.style.height = sH + 'px';
+            if (_btPriceChart) _btPriceChart.applyOptions({ width: pBox.clientWidth, height: pH });
+            if (_btScoreChart) _btScoreChart.applyOptions({ width: sBox.clientWidth, height: sH });
+        }, 120);
+    });
 
     window.addEventListener('DOMContentLoaded', () => {
         if (window.location.hash === '#accuracy') {
@@ -2173,15 +2653,6 @@ def generate_html():
             margin-top: 4rem;
         }}
         
-        @media (max-width: 768px) {{
-            .logo {{ font-size: 2.2rem; }}
-            header {{ padding: 2.5rem 1.2rem; }}
-            .sentiment-hero {{ grid-template-columns: 1fr; }}
-            .sentiment-mini-grid {{ grid-template-columns: 1fr 1fr; gap: 0.8rem; }}
-            .index-grid {{ grid-template-columns: 1fr 1fr; gap: 0.8rem; }}
-            .index-price {{ font-size: 1.2rem; }}
-            .card {{ padding: 1.4rem; }}
-        }}
         {ACCURACY_TAB_CSS}
     </style>
 </head>
@@ -2285,7 +2756,7 @@ def generate_html():
         }}, 5 * 60 * 1000); // 5 minutes
     }}
 
-    // ── 大盤互動式 K 線圖（Lightweight Charts）──
+    // ── 大盤互動式 K 線圖（Lightweight Charts，支援桌機表格抽屜與手機卡片抽屜）──
     const _idxRendered = new Set();
     const _idxCharts = {{}};
 
@@ -2297,24 +2768,51 @@ def generate_html():
         row.style.display = visible ? 'none' : 'table-row';
         if (arrow) arrow.classList.toggle('open', !visible);
 
+        const chartKeyId = 'd_' + key;
         if (!visible) {{
-            if (!_idxRendered.has(key)) {{
-                _idxRendered.add(key);
-                setTimeout(() => renderIndexChart(key), 40);
-            }} else if (_idxCharts[key]) {{
+            if (!_idxRendered.has(chartKeyId)) {{
+                _idxRendered.add(chartKeyId);
+                setTimeout(() => renderIndexChart(key, 'chart-box-' + key, chartKeyId), 40);
+            }} else if (_idxCharts[chartKeyId]) {{
                 const box = document.getElementById('chart-box-' + key);
                 if (box && box.clientWidth > 0) {{
-                    _idxCharts[key].applyOptions({{ width: box.clientWidth }});
-                    _idxCharts[key].timeScale().fitContent();
+                    _idxCharts[chartKeyId].applyOptions({{ width: box.clientWidth }});
+                    _idxCharts[chartKeyId].timeScale().fitContent();
                 }}
             }}
         }}
     }}
 
-    function renderIndexChart(key) {{
+    function toggleMobileIndexChart(key) {{
+        const drawer = document.getElementById('m-chart-drawer-' + key);
+        if (!drawer) return;
+        const arrow = document.getElementById('m-arrow-' + key);
+        const btn = document.getElementById('m-btn-' + key);
+        const visible = drawer.style.display !== 'none';
+        drawer.style.display = visible ? 'none' : 'block';
+        if (arrow) arrow.classList.toggle('open', !visible);
+        if (btn) btn.textContent = visible ? '📈 展開互動 K 線圖' : '🔼 收合 K 線圖';
+
+        const chartKeyId = 'm_' + key;
+        if (!visible) {{
+            if (!_idxRendered.has(chartKeyId)) {{
+                _idxRendered.add(chartKeyId);
+                setTimeout(() => renderIndexChart(key, 'm-chart-box-' + key, chartKeyId), 40);
+            }} else if (_idxCharts[chartKeyId]) {{
+                const box = document.getElementById('m-chart-box-' + key);
+                if (box && box.clientWidth > 0) {{
+                    _idxCharts[chartKeyId].applyOptions({{ width: box.clientWidth }});
+                    _idxCharts[chartKeyId].timeScale().fitContent();
+                }}
+            }}
+        }}
+    }}
+
+    function renderIndexChart(key, boxId, chartKeyId) {{
         const store = window.__INDEX_CHART_DATA__ || {{}};
         const entry = store[key];
-        const container = document.getElementById('chart-box-' + key);
+        const container = document.getElementById(boxId || ('chart-box-' + key));
+        const storeKey = chartKeyId || key;
         if (!entry || !entry.history || !entry.history.length || !container) return;
         if (typeof LightweightCharts === 'undefined') {{
             container.innerHTML = '<div style="padding:2rem;text-align:center;color:#f85149;">⚠️ 無法載入 Lightweight Charts 圖表元件</div>';
@@ -2323,21 +2821,22 @@ def generate_html():
 
         const data = entry.history;
         container.innerHTML = '';
-        const chartHeight = window.innerWidth < 768 ? 300 : 380;
+        const isMobile = window.innerWidth <= 768;
+        const chartHeight = isMobile ? 270 : 380;
         container.style.height = chartHeight + 'px';
-        const initWidth = container.clientWidth || container.parentElement.clientWidth || 720;
+        const initWidth = container.clientWidth || container.parentElement.clientWidth || 340;
 
         const chart = LightweightCharts.createChart(container, {{
             width: initWidth,
             height: chartHeight,
-            layout: {{ background: {{ type: 'solid', color: '#131722' }}, textColor: '#9ca3af' }},
+            layout: {{ background: {{ type: 'solid', color: '#131722' }}, textColor: '#9ca3af', fontSize: isMobile ? 10 : 12 }},
             grid: {{ vertLines: {{ color: '#1e2130' }}, horzLines: {{ color: '#1e2130' }} }},
             crosshair: {{ mode: LightweightCharts.CrosshairMode.Normal }},
             handleScroll: {{ mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: false }},
             handleScale: {{ axisPressedMouseMove: true, mouseWheel: true, pinch: true }},
             timeScale: {{ borderColor: '#2d3250', timeVisible: true }},
         }});
-        _idxCharts[key] = chart;
+        _idxCharts[storeKey] = chart;
 
         const candleSeries = chart.addSeries(LightweightCharts.CandlestickSeries, {{
             upColor: '#ef5350', downColor: '#26a69a',
@@ -2380,9 +2879,10 @@ def generate_html():
 
         const legend = document.createElement('div');
         Object.assign(legend.style, {{
-            position: 'absolute', left: '12px', top: '10px', zIndex: 2,
-            fontSize: '12px', fontFamily: 'monospace', color: '#e6edf3', pointerEvents: 'none',
-            background: 'rgba(13,17,23,0.65)', padding: '4px 8px', borderRadius: '6px'
+            position: 'absolute', left: isMobile ? '6px' : '12px', top: isMobile ? '6px' : '10px', zIndex: 2,
+            maxWidth: 'calc(100% - 72px)', lineHeight: '1.35',
+            fontSize: isMobile ? '10px' : '12px', fontFamily: 'monospace', color: '#e6edf3', pointerEvents: 'none',
+            background: 'rgba(13,17,23,0.72)', padding: isMobile ? '3px 6px' : '4px 8px', borderRadius: '6px'
         }});
         legend.innerHTML = `<b>${{entry.name}} (${{entry.symbol}})</b> · <span style="color:#f59e0b">MA5</span> <span style="color:#34d399">MA20</span> <span style="color:#60a5fa">MA60</span> <span style="color:#f472b6">MA120</span> <span style="color:#fb923c">MA240</span> <span style="color:#a78bfa">BB</span>`;
         container.appendChild(legend);
