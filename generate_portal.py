@@ -1488,6 +1488,12 @@ ACCURACY_TAB_SCRIPT = r"""
             } else {
                 setTimeout(resizeBacktestCharts, 40);
             }
+        } else if (tabName === 'flow') {
+            if (!_cfState.rendered) {
+                initCapitalFlowTab();
+            } else {
+                setTimeout(resizeFlowChart, 40);
+            }
         }
     }
 
@@ -2247,7 +2253,581 @@ ACCURACY_TAB_SCRIPT = r"""
     window.addEventListener('DOMContentLoaded', () => {
         if (window.location.hash === '#accuracy') {
             switchPortalTab('accuracy');
+        } else if (window.location.hash === '#flow') {
+            switchPortalTab('flow');
         }
+    });
+"""
+
+
+def load_or_compute_capital_flow():
+    """優先讀取 15 分鐘內剛產出的 reports/capital_flow.json，否則即時執行第一階段資金流向分析。"""
+    cf_path = report_dir / "capital_flow.json"
+    if cf_path.exists():
+        try:
+            data = json.loads(cf_path.read_text(encoding="utf-8"))
+            updated_iso = data.get("updated_iso")
+            if updated_iso:
+                dt = datetime.fromisoformat(updated_iso)
+                age_sec = (datetime.now(TW_TZ) - dt).total_seconds()
+                if 0 <= age_sec <= 900 and data.get("assets"):
+                    return data
+        except Exception as e:
+            print(f"⚠️ 讀取既有 capital_flow.json 失敗: {e}")
+
+    try:
+        from capital_flow import analyze_capital_flow
+        return analyze_capital_flow(save_json=True)
+    except Exception as e:
+        print(f"⚠️ 執行資金流向分析失敗: {e}")
+        return None
+
+
+def render_capital_flow_tab(flow: dict) -> str:
+    """渲染『💸 資金流向』分頁骨架並內嵌 JSON（桌機／手機自適應）。"""
+    if not flow or not flow.get("assets"):
+        return """
+        <div class="bt-empty">
+            <div style="font-size:2.2rem;margin-bottom:0.6rem;">💸</div>
+            <div style="font-size:1.05rem;font-weight:700;color:#f0f6fc;margin-bottom:0.4rem;">暫無資金流向資料</div>
+            <div style="color:#8b949e;font-size:0.88rem;">請執行 <code>python capital_flow.py</code> 後重新產生儀表板。</div>
+        </div>
+        """
+
+    cf_json = json.dumps(flow, ensure_ascii=False).replace("</", "<\\/")
+    return f"""
+        <div id="cf-root">
+            <!-- 1. 現金流向總覽卡 -->
+            <div class="cf-hero" id="cf-hero"></div>
+
+            <!-- 2. 資金拉鋸雷達（避險/現金 ◀━━●━━▶ 風險/攻擊） -->
+            <div class="section-header" style="justify-content:space-between;flex-wrap:wrap;gap:0.5rem;">
+                <span class="section-title">⚖️ 資金流向拉鋸雷達（避險現金 ◀ 50 ▶ 風險攻擊）</span>
+                <span style="font-size:0.78rem;color:#8b949e;">指標向右代表現金湧入風險／攻擊資產，向左代表退回債市／防禦／美元</span>
+            </div>
+            <div class="cf-tug-grid" id="cf-tug-grid"></div>
+
+            <!-- 3. 近 3 個月大類資產資金分流走勢 -->
+            <div class="section-header" style="justify-content:space-between;flex-wrap:wrap;gap:0.6rem;">
+                <span class="section-title">📈 近 3 個月資金分流走勢（起點歸零累積報酬 %）</span>
+                <div class="bt-seg-group" id="cf-chart-switch">
+                    <button type="button" class="bt-seg-btn active" data-c="global">🌍 全球大類資產</button>
+                    <button type="button" class="bt-seg-btn" data-c="tw">🇹🇼 台股核心 ETF</button>
+                </div>
+            </div>
+            <div class="bt-chart-card">
+                <div class="bt-chart-hud" id="cf-chart-hud">移至圖表上可同步檢視各類資產近 3 個月累計漲跌幅</div>
+                <div class="cf-chart-legend" id="cf-chart-legend"></div>
+                <div id="cf-line-chart" class="bt-chart-box" style="height:310px;"></div>
+            </div>
+
+            <!-- 4. 吸金 vs 失血 資金輪動總表（桌機表格 + 手機卡片） -->
+            <div class="section-header" style="justify-content:space-between;flex-wrap:wrap;gap:0.6rem;">
+                <span class="section-title">🧭 全球與台股資金輪動排行（量價吸金判定）</span>
+                <div class="bt-toolbar-controls">
+                    <div class="bt-seg-group" id="cf-group-filter">
+                        <button type="button" class="bt-seg-btn active" data-g="all">全部</button>
+                        <button type="button" class="bt-seg-btn" data-g="global">🌍 全球</button>
+                        <button type="button" class="bt-seg-btn" data-g="tw">🇹🇼 台股 ETF</button>
+                    </div>
+                    <div class="bt-seg-group" id="cf-sort-switch">
+                        <button type="button" class="bt-seg-btn active" data-s="flow_score">吸金評分</button>
+                        <button type="button" class="bt-seg-btn" data-s="ret_5d">5日漲跌</button>
+                        <button type="button" class="bt-seg-btn" data-s="ret_20d">20日漲跌</button>
+                        <button type="button" class="bt-seg-btn" data-s="vol_ratio">量能倍數</button>
+                    </div>
+                </div>
+            </div>
+            <div class="ma-table-wrap desktop-only">
+                <table class="ma-table bt-table" id="cf-asset-table"></table>
+            </div>
+            <div class="bt-mobile-cards mobile-only" id="cf-asset-cards"></div>
+
+            <div class="bt-method-box">
+                <strong>📘 資金流向判讀說明（第一階段：全球大類資產 ＋ 台股核心 ETF）</strong><br>
+                • <strong>量能倍數（5D/20D）</strong>：以近 5 日平均成交金額 ÷ 近 20 日平均成交金額衡量資金進出熱度；<strong>&gt;= 1.12x 且收紅</strong> 判定為「🔥 真金流入」，<strong>&gt;= 1.12x 且收黑</strong> 判定為「🩸 放量撤出」。<br>
+                • <strong>拉鋸位置（0～100）</strong>：結合配對比率的 5 日（55%）與 20 日（45%）變化計算，&gt; 50 偏向右側風險／攻擊／台股，&lt; 50 偏向左側避險／防禦／現金。<br>
+                • <strong>相對基準（20日）</strong>：全球標的對比 S&amp;P 500 (SPY)、台股 ETF 對比 0050，正值代表跑贏大盤吸引超額資金。
+            </div>
+        </div>
+        <script>
+        window.__CAPITAL_FLOW__ = {cf_json};
+        </script>
+    """
+
+
+CAPITAL_FLOW_CSS = """
+        /* ── 資金流向分頁樣式 ── */
+        .cf-hero {
+            display: grid;
+            grid-template-columns: 1.15fr 1fr;
+            gap: 1.15rem;
+            margin-bottom: 1.5rem;
+        }
+        .cf-hero-main, .cf-hero-rank {
+            background: #161b22;
+            border: 1px solid #30363d;
+            border-radius: 12px;
+            padding: 1.35rem;
+        }
+        .cf-hero-top { display: flex; align-items: center; gap: 0.9rem; margin-bottom: 0.9rem; }
+        .cf-hero-emoji { font-size: 2.4rem; line-height: 1; }
+        .cf-hero-score { font-size: 2rem; font-weight: 700; line-height: 1.2; }
+        .cf-hero-level { font-size: 0.96rem; font-weight: 600; margin-left: 0.35rem; }
+        .cf-headline {
+            background: rgba(96, 165, 250, 0.08);
+            border: 1px solid rgba(96, 165, 250, 0.25);
+            border-radius: 10px;
+            padding: 0.78rem 0.95rem;
+            font-size: 0.9rem;
+            color: #f0f6fc;
+            line-height: 1.55;
+            margin: 0.85rem 0;
+        }
+        .cf-fx-strip { display: flex; flex-wrap: wrap; gap: 0.55rem; }
+        .cf-fx-pill {
+            background: #0d1117;
+            border: 1px solid #21262d;
+            border-radius: 8px;
+            padding: 0.38rem 0.72rem;
+            font-size: 0.78rem;
+            color: #c9d1d9;
+        }
+        .cf-hero-rank {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 0.85rem;
+        }
+        .cf-rank-col { display: flex; flex-direction: column; gap: 0.5rem; }
+        .cf-rank-title { font-size: 0.84rem; font-weight: 700; color: #f0f6fc; padding-bottom: 0.35rem; border-bottom: 1px solid #21262d; }
+        .cf-rank-item {
+            background: #0d1117;
+            border: 1px solid #21262d;
+            border-radius: 8px;
+            padding: 0.55rem 0.7rem;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 0.5rem;
+        }
+        .cf-rank-name { font-size: 0.82rem; font-weight: 600; color: #e6edf3; }
+        .cf-rank-sub { font-size: 0.7rem; color: #8b949e; }
+        .cf-rank-val { text-align: right; font-size: 0.82rem; font-weight: 700; white-space: nowrap; }
+
+        /* ── 資金拉鋸卡片 ── */
+        .cf-tug-grid {
+            display: grid;
+            grid-template-columns: repeat(2, 1fr);
+            gap: 1rem;
+            margin-bottom: 1.7rem;
+        }
+        .cf-tug-card {
+            background: #161b22;
+            border: 1px solid #30363d;
+            border-radius: 12px;
+            padding: 1.1rem 1.2rem;
+            display: flex;
+            flex-direction: column;
+            gap: 0.55rem;
+        }
+        .cf-tug-head { display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
+        .cf-tug-title { font-size: 0.92rem; font-weight: 700; color: #f0f6fc; }
+        .cf-tug-ends { display: flex; justify-content: space-between; font-size: 0.76rem; font-weight: 600; color: #c9d1d9; }
+        .cf-tug-track {
+            position: relative;
+            height: 12px;
+            background: #0d1117;
+            border: 1px solid #21262d;
+            border-radius: 999px;
+            overflow: hidden;
+        }
+        .cf-tug-mid { position: absolute; left: 50%; top: 0; bottom: 0; width: 1.5px; background: #484f58; z-index: 1; }
+        .cf-tug-fill { position: absolute; top: 1px; bottom: 1px; border-radius: 999px; }
+        .cf-tug-dot {
+            position: absolute;
+            top: 50%;
+            width: 10px;
+            height: 10px;
+            border-radius: 50%;
+            background: #f0f6fc;
+            border: 2px solid #0d1117;
+            transform: translate(-50%, -50%);
+            z-index: 2;
+        }
+        .cf-tug-foot {
+            display: flex;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            gap: 0.35rem;
+            font-size: 0.75rem;
+            color: #8b949e;
+        }
+        .cf-tug-desc { font-size: 0.74rem; color: #6e7681; }
+
+        .cf-chart-legend {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.45rem 0.9rem;
+            padding: 0.55rem 1rem;
+            background: #131722;
+            border-bottom: 1px solid #1e2130;
+            font-size: 0.78rem;
+        }
+        .cf-leg-item { display: inline-flex; align-items: center; gap: 0.32rem; color: #c9d1d9; }
+        .cf-leg-dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+
+        .cf-score-bar-wrap { display: inline-flex; align-items: center; gap: 0.45rem; }
+        .cf-score-track { width: 64px; height: 7px; background: #21262d; border-radius: 999px; overflow: hidden; display: inline-block; vertical-align: middle; }
+        .cf-score-fill { height: 100%; border-radius: 999px; }
+
+        @media (max-width: 960px) {
+            .cf-hero { grid-template-columns: 1fr; }
+        }
+        @media (max-width: 768px) {
+            .cf-hero { gap: 0.85rem; margin-bottom: 1.15rem; }
+            .cf-hero-main, .cf-hero-rank { padding: 1rem; }
+            .cf-hero-emoji { font-size: 2rem; }
+            .cf-hero-score { font-size: 1.65rem; }
+            .cf-headline { font-size: 0.84rem; padding: 0.65rem 0.8rem; margin: 0.65rem 0; }
+            .cf-hero-rank { grid-template-columns: 1fr; gap: 0.85rem; }
+            .cf-tug-grid { grid-template-columns: 1fr; gap: 0.75rem; margin-bottom: 1.25rem; }
+            .cf-tug-card { padding: 0.9rem 0.95rem; }
+            .cf-tug-ends { font-size: 0.72rem; }
+            .cf-chart-legend { padding: 0.45rem 0.75rem; font-size: 0.72rem; gap: 0.3rem 0.65rem; }
+        }
+"""
+
+
+CAPITAL_FLOW_SCRIPT = r"""
+    // ── 資金流向分頁互動邏輯 ──
+    let _cfState = { chartGroup: 'global', groupFilter: 'all', sortBy: 'flow_score', rendered: false };
+    let _cfChart = null;
+    let _cfResizeObs = null;
+
+    function initCapitalFlowTab() {
+        const data = window.__CAPITAL_FLOW__;
+        if (!data || !data.assets) return;
+        _cfState.rendered = true;
+
+        document.querySelectorAll('#cf-chart-switch .bt-seg-btn').forEach(btn => {
+            btn.onclick = () => {
+                _cfState.chartGroup = btn.dataset.c;
+                document.querySelectorAll('#cf-chart-switch .bt-seg-btn').forEach(x => x.classList.toggle('active', x.dataset.c === _cfState.chartGroup));
+                renderFlowChart(data);
+            };
+        });
+        document.querySelectorAll('#cf-group-filter .bt-seg-btn').forEach(btn => {
+            btn.onclick = () => {
+                _cfState.groupFilter = btn.dataset.g;
+                document.querySelectorAll('#cf-group-filter .bt-seg-btn').forEach(x => x.classList.toggle('active', x.dataset.g === _cfState.groupFilter));
+                renderFlowAssets(data);
+            };
+        });
+        document.querySelectorAll('#cf-sort-switch .bt-seg-btn').forEach(btn => {
+            btn.onclick = () => {
+                _cfState.sortBy = btn.dataset.s;
+                document.querySelectorAll('#cf-sort-switch .bt-seg-btn').forEach(x => x.classList.toggle('active', x.dataset.s === _cfState.sortBy));
+                renderFlowAssets(data);
+            };
+        });
+
+        renderFlowHero(data);
+        renderFlowTug(data);
+        renderFlowAssets(data);
+        setTimeout(() => renderFlowChart(data), 30);
+    }
+
+    function renderFlowHero(data) {
+        const el = document.getElementById('cf-hero');
+        if (!el) return;
+        const s = data.summary || {};
+        const ptr = Math.max(2, Math.min(98, Number(s.risk_score || 50)));
+
+        const fxPills = [];
+        if (s.fx) {
+            const twdDir = s.fx.twd_stronger ? '台幣升值・偏匯入' : '台幣貶值・偏匯出';
+            fxPills.push(`<span class="cf-fx-pill">💵 美元兌台幣 <strong>${s.fx.usdtwd}</strong> <span style="color:${s.fx.twd_stronger ? '#3fb950' : '#f85149'}">(${_fmtPct(s.fx.ret_5d)} · ${twdDir})</span></span>`);
+        }
+        if (s.dxy) {
+            fxPills.push(`<span class="cf-fx-pill">🌐 美元指數 <strong>${s.dxy.close}</strong> <span style="color:${_retColor(s.dxy.ret_5d)}">(5日 ${_fmtPct(s.dxy.ret_5d)})</span></span>`);
+        }
+
+        const rankItemHtml = (a) => {
+            const vr = a.vol_ratio !== null && a.vol_ratio !== undefined ? ` · 量比 ${a.vol_ratio.toFixed(2)}x` : '';
+            return `<div class="cf-rank-item">
+                <div>
+                    <div class="cf-rank-name">${a.name}</div>
+                    <div class="cf-rank-sub">${a.category}${vr} · ${a.status.label}</div>
+                </div>
+                <div class="cf-rank-val">
+                    <div style="color:${_retColor(a.ret_5d)}">5日 ${_fmtPct(a.ret_5d)}</div>
+                    <div style="font-size:0.7rem;color:${_retColor(a.ret_20d)}">20日 ${_fmtPct(a.ret_20d)}</div>
+                </div>
+            </div>`;
+        };
+
+        el.innerHTML = `
+            <div class="cf-hero-main">
+                <div class="cf-hero-top">
+                    <span class="cf-hero-emoji">${s.emoji || '💸'}</span>
+                    <div>
+                        <div class="gauge-label">資金風險偏好評分（Risk-On / Risk-Off）</div>
+                        <div class="cf-hero-score" style="color:${s.color || '#60a5fa'}">${s.risk_score ?? 50} <span class="cf-hero-level">${s.level || ''}</span></div>
+                    </div>
+                </div>
+                <div class="gauge-bar-wrap">
+                    <div class="gauge-bar">
+                        <div class="gauge-pointer" style="left:${ptr}%;"></div>
+                    </div>
+                    <div class="gauge-ticks">
+                        <span>0 全面避險</span>
+                        <span>35 偏防禦</span>
+                        <span>50 中性輪動</span>
+                        <span>65 偏風險</span>
+                        <span>100 積極攻擊</span>
+                    </div>
+                </div>
+                <div class="cf-headline">💡 ${s.headline || ''}</div>
+                <div class="cf-fx-strip">${fxPills.join('')}</div>
+            </div>
+            <div class="cf-hero-rank">
+                <div class="cf-rank-col">
+                    <div class="cf-rank-title">🔥 近期最吸金 Top 3</div>
+                    ${(s.top_inflow || []).map(rankItemHtml).join('')}
+                </div>
+                <div class="cf-rank-col">
+                    <div class="cf-rank-title">❄️ 近期失血最多 Top 3</div>
+                    ${(s.top_outflow || []).map(rankItemHtml).join('')}
+                </div>
+            </div>
+        `;
+    }
+
+    function renderFlowTug(data) {
+        const grid = document.getElementById('cf-tug-grid');
+        if (!grid) return;
+        const pairs = data.tug_of_war || [];
+        grid.innerHTML = pairs.map(p => {
+            // 左端 (0) = 避險/防禦 (right_label)，右端 (100) = 風險/攻擊 (left_label)，與 0→100 儀表方向一致
+            const pos = Number(p.position ?? 50);
+            const isRisk = pos >= 50;
+            const leftPct = isRisk ? 50 : pos;
+            const widthPct = Math.abs(pos - 50);
+            const fillColor = isRisk ? '#3fb950' : '#f85149';
+            const badgeCls = p.tilt.startsWith('left') ? 'badge-bull' : (p.tilt.startsWith('right') ? 'badge-bear' : 'badge-neutral');
+            const maTag = p.above_ma20 ? '<span class="ma-above">▲ 站上20日均比</span>' : '<span class="ma-below">▼ 跌破20日均比</span>';
+
+            return `<div class="cf-tug-card">
+                <div class="cf-tug-head">
+                    <div class="cf-tug-title">${p.title}</div>
+                    <span class="trend-badge ${badgeCls}">${p.verdict}</span>
+                </div>
+                <div class="cf-tug-ends">
+                    <span style="color:${!isRisk ? '#f85149' : '#8b949e'}">${p.right_label}</span>
+                    <span style="color:${isRisk ? '#3fb950' : '#8b949e'}">${p.left_label}</span>
+                </div>
+                <div class="cf-tug-track">
+                    <div class="cf-tug-mid"></div>
+                    <div class="cf-tug-fill" style="left:${leftPct}%;width:${widthPct}%;background:${fillColor};"></div>
+                    <div class="cf-tug-dot" style="left:${pos}%;"></div>
+                </div>
+                <div class="cf-tug-foot">
+                    <span>5日比率 <strong style="color:${_retColor(p.chg_5d)}">${_fmtPct(p.chg_5d)}</strong> ｜ 20日 <strong style="color:${_retColor(p.chg_20d)}">${_fmtPct(p.chg_20d)}</strong></span>
+                    <span>${maTag}</span>
+                </div>
+                <div class="cf-tug-desc">${p.desc}</div>
+            </div>`;
+        }).join('');
+    }
+
+    function renderFlowAssets(data) {
+        const tbl = document.getElementById('cf-asset-table');
+        const mCards = document.getElementById('cf-asset-cards');
+        const list = (data.assets || [])
+            .filter(a => _cfState.groupFilter === 'all' || a.group === _cfState.groupFilter)
+            .slice()
+            .sort((a, b) => {
+                const k = _cfState.sortBy;
+                const va = a[k] ?? -999;
+                const vb = b[k] ?? -999;
+                return vb - va;
+            });
+
+        const toneCls = (tone) => tone === 'bull' ? 'badge-bull' : (tone === 'bear' ? 'badge-bear' : 'badge-neutral');
+        const scoreBarColor = (sc) => sc >= 60 ? '#3fb950' : (sc <= 40 ? '#f85149' : '#eab308');
+
+        if (tbl) {
+            tbl.innerHTML = `
+                <thead>
+                    <tr>
+                        <th>標的</th>
+                        <th>分類</th>
+                        <th class="num-cell">最新價</th>
+                        <th class="num-cell">今日</th>
+                        <th class="num-cell">5日漲跌</th>
+                        <th class="num-cell">20日漲跌</th>
+                        <th class="num-cell">相對基準 (20日)</th>
+                        <th class="num-cell">量能倍數 (5D/20D)</th>
+                        <th>量價吸金判定</th>
+                        <th class="num-cell">吸金評分</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    ${list.map(a => {
+                        const vrTxt = a.vol_ratio !== null && a.vol_ratio !== undefined
+                            ? `<span style="color:${a.vol_ratio >= 1.12 ? '#60a5fa' : '#c9d1d9'};font-weight:${a.vol_ratio >= 1.12 ? 700 : 400};">${a.vol_ratio.toFixed(2)}x</span>`
+                            : '<span class="muted">—</span>';
+                        const sc = Number(a.flow_score ?? 50);
+                        return `<tr>
+                            <td><strong>${a.name}</strong><div class="sym-sub">${a.symbol} · ${a.date}</div></td>
+                            <td><span class="muted">${a.category}</span></td>
+                            <td class="num-cell"><strong>${Number(a.close).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong></td>
+                            <td class="num-cell" style="color:${_retColor(a.ret_1d)};font-weight:600;">${_fmtPct(a.ret_1d)}</td>
+                            <td class="num-cell" style="color:${_retColor(a.ret_5d)};font-weight:700;">${_fmtPct(a.ret_5d)}</td>
+                            <td class="num-cell" style="color:${_retColor(a.ret_20d)};font-weight:700;">${_fmtPct(a.ret_20d)}</td>
+                            <td class="num-cell" style="color:${_retColor(a.rel_20d)};font-weight:600;">${_fmtPct(a.rel_20d)}</td>
+                            <td class="num-cell">${vrTxt}</td>
+                            <td><span class="trend-badge ${toneCls(a.status.tone)}">${a.status.label}</span></td>
+                            <td class="num-cell">
+                                <div class="cf-score-bar-wrap">
+                                    <span class="cf-score-track"><span class="cf-score-fill" style="width:${sc}%;background:${scoreBarColor(sc)};"></span></span>
+                                    <strong style="min-width:32px;">${sc.toFixed(1)}</strong>
+                                </div>
+                            </td>
+                        </tr>`;
+                    }).join('')}
+                </tbody>
+            `;
+        }
+
+        if (mCards) {
+            mCards.innerHTML = list.map(a => {
+                const sc = Number(a.flow_score ?? 50);
+                const vrTxt = a.vol_ratio !== null && a.vol_ratio !== undefined ? `${a.vol_ratio.toFixed(2)}x` : '—';
+                return `<div class="bt-m-card">
+                    <div class="bt-m-head">
+                        <div>
+                            <div class="bt-m-title">${a.name}</div>
+                            <div class="bt-m-sub">${a.category} · ${a.symbol} · 收 ${Number(a.close).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
+                        </div>
+                        <span class="trend-badge ${toneCls(a.status.tone)}">${a.status.label}</span>
+                    </div>
+                    <div class="bt-m-grid4">
+                        <div class="bt-m-cell"><span>5日</span><strong style="color:${_retColor(a.ret_5d)}">${_fmtPct(a.ret_5d)}</strong></div>
+                        <div class="bt-m-cell"><span>20日</span><strong style="color:${_retColor(a.ret_20d)}">${_fmtPct(a.ret_20d)}</strong></div>
+                        <div class="bt-m-cell"><span>相對基準</span><strong style="color:${_retColor(a.rel_20d)}">${_fmtPct(a.rel_20d)}</strong></div>
+                        <div class="bt-m-cell"><span>量能比</span><strong style="color:${(a.vol_ratio ?? 0) >= 1.12 ? '#60a5fa' : '#e6edf3'}">${vrTxt}</strong></div>
+                    </div>
+                    <div class="bt-m-foot">
+                        <span>吸金評分：<strong style="color:${scoreBarColor(sc)}">${sc.toFixed(1)}</strong> / 100</span>
+                        <span class="cf-score-track" style="width:96px;"><span class="cf-score-fill" style="width:${sc}%;background:${scoreBarColor(sc)};"></span></span>
+                    </div>
+                </div>`;
+            }).join('');
+        }
+    }
+
+    function destroyFlowChart() {
+        if (_cfResizeObs) { _cfResizeObs.disconnect(); _cfResizeObs = null; }
+        if (_cfChart) { _cfChart.remove(); _cfChart = null; }
+    }
+
+    function resizeFlowChart() {
+        const box = document.getElementById('cf-line-chart');
+        if (_cfChart && box && box.clientWidth > 0) {
+            const h = window.innerWidth <= 768 ? 240 : 310;
+            box.style.height = h + 'px';
+            _cfChart.applyOptions({ width: box.clientWidth, height: h });
+        }
+    }
+
+    function renderFlowChart(data) {
+        destroyFlowChart();
+        const box = document.getElementById('cf-line-chart');
+        const leg = document.getElementById('cf-chart-legend');
+        const hud = document.getElementById('cf-chart-hud');
+        const chartObj = (data.charts || {})[_cfState.chartGroup];
+        if (!box || !chartObj || !chartObj.series || !chartObj.series.length) return;
+        if (typeof LightweightCharts === 'undefined') {
+            box.innerHTML = '<div style="padding:2rem;text-align:center;color:#f85149;">⚠️ 無法載入 Lightweight Charts 元件</div>';
+            return;
+        }
+
+        const isMobile = window.innerWidth <= 768;
+        const height = isMobile ? 240 : 310;
+        box.style.height = height + 'px';
+        const width = box.clientWidth || box.parentElement.clientWidth || 340;
+
+        _cfChart = LightweightCharts.createChart(box, {
+            width,
+            height,
+            layout: { background: { type: 'solid', color: '#131722' }, textColor: '#9ca3af', fontSize: isMobile ? 10 : 12 },
+            grid: { vertLines: { color: '#1e2130' }, horzLines: { color: '#1e2130' } },
+            crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
+            handleScroll: { mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: false },
+            handleScale: { axisPressedMouseMove: true, mouseWheel: true, pinch: true },
+            timeScale: { borderColor: '#2d3250', timeVisible: false },
+            rightPriceScale: { borderColor: '#2d3250' },
+        });
+
+        const seriesHandles = [];
+        chartObj.series.forEach((s, i) => {
+            const line = _cfChart.addSeries(LightweightCharts.LineSeries, {
+                color: s.color,
+                lineWidth: i === 0 ? 2.4 : 1.8,
+                priceFormat: { type: 'custom', formatter: v => (v > 0 ? '+' : '') + v.toFixed(1) + '%' },
+                lastValueVisible: true,
+                priceLineVisible: false,
+            });
+            line.setData(s.data);
+            if (i === 0) {
+                line.createPriceLine({
+                    price: 0,
+                    color: 'rgba(139,148,158,0.45)',
+                    lineWidth: 1,
+                    lineStyle: LightweightCharts.LineStyle.Dashed,
+                    axisLabelVisible: false,
+                    title: '0%',
+                });
+            }
+            const byTime = {};
+            s.data.forEach(pt => { byTime[pt.time] = pt.value; });
+            seriesHandles.push({ label: s.label, color: s.color, byTime, latest: s.latest_pct });
+        });
+
+        if (leg) {
+            leg.innerHTML = seriesHandles.map(s =>
+                `<span class="cf-leg-item"><span class="cf-leg-dot" style="background:${s.color}"></span>${s.label} <strong style="color:${_retColor(s.latest)}">${_fmtPct(s.latest)}</strong></span>`
+            ).join('');
+        }
+
+        const updateHud = (timeStr) => {
+            if (!hud) return;
+            const items = seriesHandles.map(s => {
+                const v = s.byTime[timeStr];
+                return `<span><span style="color:${s.color}">●</span> ${s.label} <strong style="color:${_retColor(v)}">${_fmtPct(v)}</strong></span>`;
+            }).join('');
+            hud.innerHTML = `<strong>${timeStr}</strong> ${items}`;
+        };
+
+        _cfChart.subscribeCrosshairMove(param => {
+            if (param.time) updateHud(param.time);
+        });
+
+        const lastDate = chartObj.dates[chartObj.dates.length - 1];
+        if (lastDate) updateHud(lastDate);
+
+        _cfChart.timeScale().fitContent();
+        _cfResizeObs = new ResizeObserver(entries => {
+            if (entries[0] && entries[0].contentRect.width > 0 && _cfChart) {
+                _cfChart.applyOptions({ width: entries[0].contentRect.width });
+            }
+        });
+        _cfResizeObs.observe(box);
+    }
+
+    window.addEventListener('resize', () => {
+        if (_cfState.rendered) resizeFlowChart();
     });
 """
 
@@ -2258,6 +2838,8 @@ ACCURACY_TAB_SCRIPT = r"""
 def generate_html():
     sentiment_data = load_or_compute_sentiment()
     sentiment_html = render_sentiment_section(sentiment_data)
+    flow_data = load_or_compute_capital_flow()
+    flow_tab_html = render_capital_flow_tab(flow_data)
     backtest_data = load_or_compute_sentiment_backtest()
     accuracy_tab_html = render_accuracy_tab(backtest_data)
     dashboard_data = fetch_dashboard_data()
@@ -2654,6 +3236,7 @@ def generate_html():
         }}
         
         {ACCURACY_TAB_CSS}
+        {CAPITAL_FLOW_CSS}
     </style>
 </head>
 <body>
@@ -2678,7 +3261,8 @@ def generate_html():
     <nav class="portal-nav" aria-label="儀表板分頁">
         <div class="portal-nav-inner">
             <button type="button" class="portal-tab-btn active" data-tab="dashboard" onclick="switchPortalTab('dashboard')">🧭 即時儀表板</button>
-            <button type="button" class="portal-tab-btn" data-tab="accuracy" onclick="switchPortalTab('accuracy')">🎯 情緒準確度回測 <span class="tab-pill">近一年</span></button>
+            <button type="button" class="portal-tab-btn" data-tab="flow" onclick="switchPortalTab('flow')">💸 資金流向</button>
+            <button type="button" class="portal-tab-btn" data-tab="accuracy" onclick="switchPortalTab('accuracy')">🎯 情緒回測 <span class="tab-pill">1年</span></button>
         </div>
     </nav>
     
@@ -2911,6 +3495,7 @@ def generate_html():
         chart.timeScale().fitContent();
     }}
     {ACCURACY_TAB_SCRIPT}
+    {CAPITAL_FLOW_SCRIPT}
     </script>
     <main>
         <div id="tab-dashboard" class="tab-panel active">
@@ -2924,6 +3509,10 @@ def generate_html():
                 {report_cards}
             </div>
             {no_reports}
+        </div>
+
+        <div id="tab-flow" class="tab-panel">
+            {flow_tab_html}
         </div>
 
         <div id="tab-accuracy" class="tab-panel">
