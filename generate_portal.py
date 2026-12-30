@@ -341,10 +341,148 @@ def load_or_compute_sentiment():
         return None
 
 
-def render_sentiment_section(sentiment: dict) -> str:
-    """將市場情緒儀表盤、均線警示、大盤 MA 狀態表與台股籌碼轉為 HTML。"""
+def _sentiment_short_meta(val: float) -> tuple[str, str, str]:
+    """回傳 (色碼, 完整等級, 手機精簡等級)。"""
+    if val < 25:
+        return "#ef4444", "極度恐慌", "極恐"
+    if val < 45:
+        return "#f97316", "偏向恐慌", "恐慌"
+    if val <= 55:
+        return "#eab308", "中性觀望", "中性"
+    if val < 75:
+        return "#22c55e", "偏向樂觀", "樂觀"
+    return "#10b981", "極度貪婪", "貪婪"
+
+
+def _build_recent_5d_sentiment(sentiment: dict, backtest: dict) -> list:
+    """從近一年回測日序列擷取過去 5 個交易日的情緒分數，並將最新一日與即時分數對齊。"""
+    entries = []
+    if backtest and backtest.get("benchmarks"):
+        benches = backtest["benchmarks"]
+        b = benches.get("^TWII") or benches.get(backtest.get("default_benchmark", "")) or next(iter(benches.values()))
+        raw_series = (b or {}).get("daily_series") or []
+        for row in raw_series[-6:]:
+            if row.get("score") is not None:
+                entries.append({
+                    "date": str(row.get("date", "")),
+                    "score": float(row["score"]),
+                    "global": row.get("global"),
+                    "trend": row.get("trend"),
+                    "chips": row.get("chips"),
+                })
+
+    # 與即時儀表板最新分數對齊（避免同日分數不一致或盤中最新日漏掉）
+    ov = (sentiment or {}).get("overall") or {}
+    sub = (sentiment or {}).get("sub_scores") or {}
+    live_score = ov.get("score")
+    if isinstance(live_score, (int, float)):
+        live_date = ""
+        for idx in (sentiment or {}).get("indices") or []:
+            if idx.get("symbol") == "^TWII" and idx.get("date"):
+                live_date = str(idx["date"])
+                break
+        if not live_date:
+            live_date = str((sentiment or {}).get("updated_iso", ""))[:10]
+
+        live_node = {
+            "date": live_date or "最新",
+            "score": float(live_score),
+            "global": sub.get("global_sentiment"),
+            "trend": sub.get("market_trend"),
+            "chips": sub.get("tw_chips"),
+        }
+        if entries:
+            if live_date and entries[-1]["date"] == live_date:
+                entries[-1] = live_node
+            elif live_date and live_date > entries[-1]["date"]:
+                entries.append(live_node)
+        else:
+            entries.append(live_node)
+
+    if not entries:
+        return []
+
+    # 計算日變動後取最後 5 天
+    for i, item in enumerate(entries):
+        item["delta"] = round(item["score"] - entries[i - 1]["score"], 1) if i > 0 else None
+
+    recent = entries[-5:]
+    for i, item in enumerate(recent):
+        item["is_latest"] = (i == len(recent) - 1)
+    return recent
+
+
+def _render_recent_5d_html(items: list) -> str:
+    """渲染即時儀表板中的『📅 過去 5 日市場情緒走勢』卡片（桌機／手機自適應）。"""
+    if not items:
+        return ""
+
+    first_sc = items[0]["score"]
+    last_sc = items[-1]["score"]
+    net_diff = round(last_sc - first_sc, 1)
+    if net_diff >= 2.0:
+        trend_cls = "badge-bull"
+        trend_txt = f"近{len(items)}日 {net_diff:+.1f}（升溫 ↗）"
+    elif net_diff <= -2.0:
+        trend_cls = "badge-bear"
+        trend_txt = f"近{len(items)}日 {net_diff:+.1f}（降溫 ↘）"
+    else:
+        trend_cls = "badge-neutral"
+        trend_txt = f"近{len(items)}日 {net_diff:+.1f}（持平 →）"
+
+    day_cards = ""
+    for it in items:
+        sc = float(it["score"])
+        color, full_lvl, short_lvl = _sentiment_short_meta(sc)
+        bar_h = max(8.0, min(100.0, sc))
+        date_str = it["date"]
+        short_date = date_str[5:].replace("-", "/") if len(date_str) >= 10 else date_str
+
+        delta = it.get("delta")
+        if delta is None:
+            delta_html = "<span class='s5d-delta muted'>—</span>"
+        else:
+            d_color = "#3fb950" if delta > 0 else ("#f85149" if delta < 0 else "#8b949e")
+            delta_html = f"<span class='s5d-delta' style='color:{d_color}'>{delta:+.1f}</span>"
+
+        def _f(v):
+            return f"{v:.0f}" if isinstance(v, (int, float)) else "—"
+
+        latest_cls = " is-latest" if it.get("is_latest") else ""
+        latest_tag = "<span class='s5d-latest-tag'>最新</span>" if it.get("is_latest") else ""
+
+        day_cards += f"""
+            <div class="s5d-col{latest_cls}">
+                <div class="s5d-date">{short_date}{latest_tag}</div>
+                <div class="s5d-bar-stage">
+                    <div class="s5d-mid-line"></div>
+                    <div class="s5d-bar" style="height:{bar_h:.1f}%;background:{color};"></div>
+                </div>
+                <div class="s5d-score" style="color:{color}">{sc:.1f}</div>
+                {delta_html}
+                <div class="s5d-lvl-full">{full_lvl}</div>
+                <div class="s5d-lvl-short">{short_lvl}</div>
+                <div class="s5d-subs">全{_f(it.get('global'))} · 趨{_f(it.get('trend'))} · 籌{_f(it.get('chips'))}</div>
+            </div>"""
+
+    return f"""
+        <div class="sentiment-5d-card">
+            <div class="s5d-header">
+                <div class="s5d-title">📅 過去 5 個交易日情緒指標</div>
+                <span class="trend-badge {trend_cls}">{trend_txt}</span>
+            </div>
+            <div class="s5d-grid">
+                {day_cards}
+            </div>
+        </div>"""
+
+
+def render_sentiment_section(sentiment: dict, backtest: dict = None) -> str:
+    """將市場情緒儀表盤、過去 5 日情緒、均線警示、大盤 MA 狀態表與台股籌碼轉為 HTML。"""
     if not sentiment:
         return ""
+
+    recent_5d_html = _render_recent_5d_html(_build_recent_5d_sentiment(sentiment, backtest))
 
     ov = sentiment.get("overall", {})
     sub = sentiment.get("sub_scores", {})
@@ -695,6 +833,8 @@ def render_sentiment_section(sentiment: dict) -> str:
                 {_sub_bar("🏦 台股籌碼情緒", sub.get("tw_chips"), "30%")}
             </div>
         </div>
+
+        {recent_5d_html}
 
         {alerts_html}
 
@@ -2357,6 +2497,89 @@ def render_capital_flow_tab(flow: dict) -> str:
 
 
 CAPITAL_FLOW_CSS = """
+        /* ── 過去 5 日情緒走勢卡片 ── */
+        .sentiment-5d-card {
+            background: #161b22;
+            border: 1px solid #30363d;
+            border-radius: 12px;
+            padding: 1.15rem 1.3rem;
+            margin-bottom: 1.2rem;
+        }
+        .s5d-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 0.6rem;
+            flex-wrap: wrap;
+            margin-bottom: 0.9rem;
+        }
+        .s5d-title { font-size: 0.92rem; font-weight: 700; color: #f0f6fc; }
+        .s5d-grid {
+            display: grid;
+            grid-template-columns: repeat(5, 1fr);
+            gap: 0.75rem;
+        }
+        .s5d-col {
+            background: #0d1117;
+            border: 1px solid #21262d;
+            border-radius: 10px;
+            padding: 0.72rem 0.55rem;
+            text-align: center;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 0.22rem;
+        }
+        .s5d-col.is-latest {
+            border-color: rgba(96, 165, 250, 0.55);
+            background: rgba(96, 165, 250, 0.06);
+        }
+        .s5d-date {
+            font-size: 0.78rem;
+            font-weight: 600;
+            color: #c9d1d9;
+            display: inline-flex;
+            align-items: center;
+            gap: 0.3rem;
+        }
+        .s5d-latest-tag {
+            font-size: 0.64rem;
+            padding: 1px 5px;
+            border-radius: 999px;
+            background: rgba(96, 165, 250, 0.2);
+            color: #93c5fd;
+        }
+        .s5d-bar-stage {
+            position: relative;
+            width: 24px;
+            height: 62px;
+            background: #161b22;
+            border: 1px solid #21262d;
+            border-radius: 6px;
+            margin: 0.25rem 0;
+            display: flex;
+            align-items: flex-end;
+            overflow: hidden;
+        }
+        .s5d-mid-line {
+            position: absolute;
+            left: 0;
+            right: 0;
+            bottom: 50%;
+            border-top: 1px dashed rgba(139, 148, 158, 0.45);
+            z-index: 1;
+        }
+        .s5d-bar {
+            width: 100%;
+            border-radius: 4px 4px 0 0;
+            transition: height 0.25s ease;
+        }
+        .s5d-score { font-size: 1.2rem; font-weight: 700; line-height: 1.15; }
+        .s5d-delta { font-size: 0.74rem; font-weight: 600; line-height: 1.1; }
+        .s5d-lvl-full { font-size: 0.74rem; color: #c9d1d9; }
+        .s5d-lvl-short { display: none; font-size: 0.68rem; color: #c9d1d9; }
+        .s5d-subs { font-size: 0.68rem; color: #8b949e; margin-top: 2px; }
+
         /* ── 資金流向分頁樣式 ── */
         .cf-hero {
             display: grid;
@@ -2494,6 +2717,20 @@ CAPITAL_FLOW_CSS = """
             .cf-tug-card { padding: 0.9rem 0.95rem; }
             .cf-tug-ends { font-size: 0.72rem; }
             .cf-chart-legend { padding: 0.45rem 0.75rem; font-size: 0.72rem; gap: 0.3rem 0.65rem; }
+
+            .sentiment-5d-card { padding: 0.9rem 0.75rem; margin-bottom: 0.9rem; }
+            .s5d-header { margin-bottom: 0.65rem; }
+            .s5d-title { font-size: 0.86rem; }
+            .s5d-grid { gap: 0.35rem; }
+            .s5d-col { padding: 0.5rem 0.2rem; border-radius: 8px; gap: 0.16rem; }
+            .s5d-date { font-size: 0.7rem; }
+            .s5d-latest-tag { display: none; }
+            .s5d-bar-stage { width: 18px; height: 48px; margin: 0.15rem 0; }
+            .s5d-score { font-size: 0.96rem; }
+            .s5d-delta { font-size: 0.66rem; }
+            .s5d-lvl-full { display: none; }
+            .s5d-lvl-short { display: block; }
+            .s5d-subs { display: none; }
         }
 """
 
@@ -2837,10 +3074,10 @@ CAPITAL_FLOW_SCRIPT = r"""
 # ==========================================
 def generate_html():
     sentiment_data = load_or_compute_sentiment()
-    sentiment_html = render_sentiment_section(sentiment_data)
+    backtest_data = load_or_compute_sentiment_backtest()
+    sentiment_html = render_sentiment_section(sentiment_data, backtest_data)
     flow_data = load_or_compute_capital_flow()
     flow_tab_html = render_capital_flow_tab(flow_data)
-    backtest_data = load_or_compute_sentiment_backtest()
     accuracy_tab_html = render_accuracy_tab(backtest_data)
     dashboard_data = fetch_dashboard_data()
     
