@@ -1642,8 +1642,6 @@ def _resolve_session_and_notify(notify_mode: str, alerts: list[dict]) -> tuple[b
 
     if 500 <= hhmm <= 830:
         session_label = "開盤前市場情緒快報"
-    elif 1250 <= hhmm <= 1345:
-        session_label = "尾盤均線與情緒預警"
     elif 1630 <= hhmm <= 2100:
         session_label = "盤後市場情緒與籌碼總結"
     else:
@@ -1657,9 +1655,7 @@ def _resolve_session_and_notify(notify_mode: str, alerts: list[dict]) -> tuple[b
         # 有任何均線突破/跌破、交叉、極端情緒或 VIX 飆升時才推播
         return len(alerts) > 0, session_label
 
-    # auto 模式：尾盤時段只推警報；開盤前與盤後固定推播
-    if 1250 <= hhmm <= 1345:
-        return len(alerts) > 0, session_label
+    # auto 模式：開盤前與盤後固定推播，其餘時段僅在有警報時推播
     if (500 <= hhmm <= 830) or (1630 <= hhmm <= 2100):
         return True, session_label
     return len(alerts) > 0, session_label
