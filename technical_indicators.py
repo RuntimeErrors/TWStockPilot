@@ -103,7 +103,7 @@ def compute_technical_indicators(df: pd.DataFrame) -> pd.DataFrame:
     # 5. KD (9, 3, 3)
     out["K9"], out["D9"] = compute_kd(out, period=9)
 
-    # 6. ATR14
+    # 6. ATR14 與 ADX / DMI (14)
     tr = pd.concat(
         [
             out["High"] - out["Low"],
@@ -113,6 +113,17 @@ def compute_technical_indicators(df: pd.DataFrame) -> pd.DataFrame:
         axis=1,
     ).max(axis=1)
     out["ATR14"] = tr.rolling(14).mean()
+
+    up_move = out["High"].diff()
+    down_move = -out["Low"].diff()
+    plus_dm = up_move.where((up_move > down_move) & (up_move > 0), 0.0)
+    minus_dm = down_move.where((down_move > up_move) & (down_move > 0), 0.0)
+    tr_s = tr.ewm(alpha=1.0 / 14.0, adjust=False).mean().replace(0, np.nan)
+    out["Plus_DI14"] = 100.0 * plus_dm.ewm(alpha=1.0 / 14.0, adjust=False).mean() / tr_s
+    out["Minus_DI14"] = 100.0 * minus_dm.ewm(alpha=1.0 / 14.0, adjust=False).mean() / tr_s
+    di_sum = (out["Plus_DI14"] + out["Minus_DI14"]).replace(0, np.nan)
+    dx = 100.0 * (out["Plus_DI14"] - out["Minus_DI14"]).abs() / di_sum
+    out["ADX14"] = dx.ewm(alpha=1.0 / 14.0, adjust=False).mean()
 
     # 7. 量比
     if "Volume" in out.columns:
@@ -245,6 +256,299 @@ def detect_divergences(df: pd.DataFrame, lookback: int = 50, order: int = 3, max
                     })
 
     return divergences
+
+
+def compute_weekly_trend(df: pd.DataFrame) -> dict:
+    """將日 K 重取樣為週 K（週五收盤），計算週 MA10/MA20 與週 KD(9,3,3) 作為大週期濾網。"""
+    if df is None or len(df) < 60:
+        return {"status": "資料不足", "tone": "neutral", "ma20": None, "above_ma20": None, "k": None, "d": None}
+
+    wdf = df.copy()
+    if "Date" in wdf.columns:
+        wdf["_dt"] = pd.to_datetime(wdf["Date"], errors="coerce")
+        wdf = wdf.dropna(subset=["_dt"]).set_index("_dt")
+    elif not isinstance(wdf.index, pd.DatetimeIndex):
+        wdf.index = pd.to_datetime(wdf.index, errors="coerce")
+        wdf = wdf[wdf.index.notna()]
+
+    if len(wdf) < 60:
+        return {"status": "資料不足", "tone": "neutral", "ma20": None, "above_ma20": None, "k": None, "d": None}
+
+    weekly = pd.DataFrame({
+        "Open": wdf["Open"].resample("W-FRI").first(),
+        "High": wdf["High"].resample("W-FRI").max(),
+        "Low": wdf["Low"].resample("W-FRI").min(),
+        "Close": wdf["Close"].resample("W-FRI").last(),
+    }).dropna(subset=["Close"])
+
+    if len(weekly) < 21:
+        return {"status": "資料不足", "tone": "neutral", "ma20": None, "above_ma20": None, "k": None, "d": None}
+
+    weekly["MA10"] = weekly["Close"].rolling(10).mean()
+    weekly["MA20"] = weekly["Close"].rolling(20).mean()
+    wk, wd = compute_kd(weekly, period=9)
+    weekly["K9"], weekly["D9"] = wk, wd
+
+    last = weekly.iloc[-1]
+    prev = weekly.iloc[-2]
+    c = float(last["Close"])
+    m10 = _r(last["MA10"], 2)
+    m20 = _r(last["MA20"], 2)
+    prev_m20 = _r(prev["MA20"], 2)
+    kv, dv = _r(last["K9"], 1), _r(last["D9"], 1)
+
+    above_m20 = (c >= m20) if m20 is not None else None
+    slope_up = (m20 >= prev_m20) if (m20 is not None and prev_m20 is not None) else None
+
+    if m10 is not None and m20 is not None:
+        if c > m10 > m20 and (kv is None or dv is None or kv >= dv):
+            status, tone = "週線多頭", "bull"
+        elif c >= m20:
+            status, tone = "週線偏多整理", "bull"
+        elif c < m10 < m20:
+            status, tone = "週線空頭", "bear"
+        else:
+            status, tone = "週線轉弱", "bear"
+    else:
+        status, tone = "週線中性", "neutral"
+
+    return {
+        "status": status,
+        "tone": tone,
+        "close": _r(c, 2),
+        "ma10": m10,
+        "ma20": m20,
+        "above_ma20": above_m20,
+        "slope_up": slope_up,
+        "k": kv,
+        "d": dv,
+    }
+
+
+def detect_breakdown_structure(
+    df: pd.DataFrame,
+    divs: list[dict],
+    adx_info: dict,
+    lookback: int = 100,
+) -> tuple[dict, list[dict]]:
+    """
+    偵測大盤／個股線圖『破底／逼近前低／破底翻（假破底）』與道氏高低點結構，
+    並同步產出近 120 根 K 線上的破底與破底翻歷史標記（供 Lightweight Charts 疊加顯示）。
+    """
+    empty_res = {
+        "state": "unknown",
+        "label": "—",
+        "tone": "neutral",
+        "dow_structure": "—",
+        "ref_low": None,
+        "ref_low_date": None,
+        "ref_high": None,
+        "dist_to_low_pct": None,
+        "broke_20d_low": False,
+        "broke_60d_low": False,
+        "days_below": 0,
+        "vol_confirm": False,
+        "has_bull_div": False,
+        "detail": "",
+    }
+    if df is None or len(df) < 35:
+        return empty_res, []
+
+    sub = df.tail(lookback).reset_index(drop=True)
+    n = len(sub)
+    has_date = "Date" in sub.columns
+    dates = [str(x) for x in sub["Date"].tolist()] if has_date else [str(i) for i in range(n)]
+
+    highs = sub["High"].to_numpy(dtype=float)
+    lows = sub["Low"].to_numpy(dtype=float)
+    closes = sub["Close"].to_numpy(dtype=float)
+    opens = sub["Open"].to_numpy(dtype=float)
+
+    curr_close = float(closes[-1])
+    curr_low = float(lows[-1])
+    curr_high = float(highs[-1])
+    curr_open = float(opens[-1])
+    curr_atr = float(sub["ATR14"].iloc[-1]) if ("ATR14" in sub.columns and pd.notna(sub["ATR14"].iloc[-1])) else (curr_close * 0.015)
+    curr_vr = float(sub["Vol_Ratio5"].iloc[-1]) if ("Vol_Ratio5" in sub.columns and pd.notna(sub["Vol_Ratio5"].iloc[-1])) else None
+
+    # 1) 嚴格以最近 5 根以前的歷史區間尋找『關鍵波段前低』與『波段前高』，避免最新幾日自己干擾支撐位
+    prior_end = max(15, n - 5)
+    prior_lows = lows[:prior_end]
+    prior_highs = highs[:prior_end]
+    ord_p = min(5, max(2, len(prior_lows) // 10))
+    troughs_p = argrelextrema(prior_lows, np.less_equal, order=ord_p)[0]
+    peaks_p = argrelextrema(prior_highs, np.greater_equal, order=ord_p)[0]
+
+    if len(troughs_p) > 0:
+        ref_low_idx = int(troughs_p[-1])
+        ref_low = float(prior_lows[ref_low_idx])
+        ref_low_date = dates[ref_low_idx]
+    else:
+        ref_low_idx = int(np.argmin(prior_lows[-40:])) + max(0, len(prior_lows) - 40)
+        ref_low = float(prior_lows[ref_low_idx])
+        ref_low_date = dates[ref_low_idx]
+
+    if len(peaks_p) > 0:
+        ref_high = float(prior_highs[int(peaks_p[-1])])
+    else:
+        ref_high = float(np.max(prior_highs[-40:]))
+
+    # 2) 道氏高低點結構（近 90 根的最近兩個波峰與波谷）
+    all_troughs = argrelextrema(lows, np.less_equal, order=ord_p)[0]
+    all_peaks = argrelextrema(highs, np.greater_equal, order=ord_p)[0]
+    dow_structure = "區間震盪"
+    if len(all_peaks) >= 2 and len(all_troughs) >= 2:
+        hh = highs[all_peaks[-1]] > highs[all_peaks[-2]] * 1.003
+        lh = highs[all_peaks[-1]] < highs[all_peaks[-2]] * 0.997
+        hl = lows[all_troughs[-1]] > lows[all_troughs[-2]] * 1.003
+        ll = lows[all_troughs[-1]] < lows[all_troughs[-2]] * 0.997
+        if hh and hl:
+            dow_structure = "多頭結構 (HH+HL)"
+        elif lh and ll:
+            dow_structure = "空頭結構 (LH+LL)"
+        elif lh and hl:
+            dow_structure = "三角收斂 (LH+HL)"
+        elif hh and ll:
+            dow_structure = "擴張震盪 (HH+LL)"
+
+    # 3) 20 日 / 60 日新低判定（對比前一日以前的區間低點）
+    low_20_prev = float(np.min(lows[max(0, n - 21) : n - 1])) if n > 21 else ref_low
+    low_60_prev = float(np.min(lows[max(0, n - 61) : n - 1])) if n > 61 else ref_low
+    broke_20d_low = curr_close < low_20_prev
+    broke_60d_low = curr_close < low_60_prev
+
+    # 4) 破底／假破底（破底翻）／逼近前低分類
+    dist_to_low_pct = (curr_close - ref_low) / ref_low * 100.0 if ref_low > 0 else 0.0
+    # 動態有效跌破門檻（0.5% ~ 1.2%，依 ATR 波動自適應）
+    min_break_pct = max(0.50, min(1.20, (curr_atr / curr_close * 100.0) * 0.35)) if curr_close > 0 else 0.50
+
+    # 連續收盤在 ref_low 之下的天數
+    days_below = 0
+    for c_v in reversed(closes):
+        if c_v < ref_low:
+            days_below += 1
+        else:
+            break
+
+    # 過去 1~5 個交易日是否曾跌破 ref_low
+    recent_5_lows = lows[max(0, n - 6) : n - 1]
+    recent_5_closes = closes[max(0, n - 6) : n - 1]
+    dipped_recently = bool(
+        (len(recent_5_lows) > 0 and np.min(recent_5_lows) < ref_low * 0.998)
+        or (len(recent_5_closes) > 0 and np.min(recent_5_closes) < ref_low)
+    )
+
+    body = abs(curr_close - curr_open)
+    lower_shadow = min(curr_open, curr_close) - curr_low
+    day_range = max(1e-9, curr_high - curr_low)
+    close_pos = (curr_close - curr_low) / day_range  # 0=收最低, 1=收最高
+    long_lower_shadow = (curr_low < ref_low * 0.998) and (curr_close >= ref_low) and (lower_shadow >= max(body * 1.2, day_range * 0.35))
+
+    vol_confirm = bool(curr_vr is not None and curr_vr >= 1.3 and close_pos <= 0.35)
+    has_bull_div = any(d.get("direction") == "bull" for d in (divs or []))
+    adx_val = adx_info.get("adx") if adx_info else None
+
+    if (dipped_recently and curr_close >= ref_low and dist_to_low_pct <= 4.5) or long_lower_shadow:
+        state = "spring"
+        label = "⚡ 疑似破底翻"
+        tone = "bull"
+        reason = "當日長下影線收腳站回前低" if long_lower_shadow else "近5日破低後收盤重新站回前低之上"
+        detail = f"{reason}（前低 {ref_low:,.1f} / {ref_low_date}，現距 {dist_to_low_pct:+.1f}%）"
+    elif dist_to_low_pct <= -min_break_pct:
+        state = "confirmed_breakdown"
+        tone = "bear"
+        risk_notes = []
+        if vol_confirm:
+            risk_notes.append("放量長黑灌破")
+        if broke_60d_low:
+            risk_notes.append("創60日新低")
+        if adx_val is not None and adx_val >= 25:
+            risk_notes.append(f"ADX={adx_val:.0f}趨勢加速")
+        if has_bull_div:
+            risk_notes.append("但出現底背離(留意反彈)")
+        if has_bull_div and not vol_confirm:
+            label = "🔻 破底(背離觀察)"
+        else:
+            label = "🚨 確認破底"
+        extra = "・".join(risk_notes) if risk_notes else f"連續 {days_below} 日收低於前低"
+        detail = f"收盤 {curr_close:,.1f} 跌破前低 {ref_low:,.1f} ({dist_to_low_pct:.1f}%)｜{extra}"
+    elif curr_close < ref_low or (curr_low < ref_low * 0.998 and close_pos < 0.4):
+        state = "initial_break"
+        label = "🔻 初破前低"
+        tone = "bear"
+        detail = f"測試跌破前低 {ref_low:,.1f} ({dist_to_low_pct:+.1f}%)，待觀察次日能否站回以辨真假破底"
+    elif dist_to_low_pct <= 2.0:
+        state = "testing_support"
+        label = "🟡 逼近前低警戒"
+        tone = "neutral"
+        detail = f"距前波段低點 {ref_low:,.1f} ({ref_low_date}) 僅 +{dist_to_low_pct:.1f}%，密切觀察支撐防守"
+    elif curr_close > ref_high * 1.002:
+        state = "breakout_high"
+        label = "🚀 突破前高"
+        tone = "bull"
+        detail = f"站上前波段高點 {ref_high:,.1f}，距前低支撐 +{dist_to_low_pct:.1f}%"
+    else:
+        state = "healthy"
+        label = "🟢 守穩前低"
+        tone = "bull"
+        detail = f"位於前波段低點 {ref_low:,.1f} ({ref_low_date}) 上方 +{dist_to_low_pct:.1f}%"
+
+    # 5) 掃描近 120 根歷史 K 線，標記顯著的『🔻破底』與『⚡破底翻』點位（含冷卻期 8 根防過度雜訊）
+    chart_markers: list[dict] = []
+    scan = df.tail(140).reset_index(drop=True)
+    sn = len(scan)
+    if sn >= 30 and "Date" in scan.columns:
+        s_lows = scan["Low"].to_numpy(dtype=float)
+        s_closes = scan["Close"].to_numpy(dtype=float)
+        s_dates = [str(x) for x in scan["Date"].tolist()]
+        last_bd_i = -99
+        last_sp_i = -99
+        for i in range(25, sn):
+            prev_20_low = float(np.min(s_lows[i - 20 : i]))
+            prev_c = float(s_closes[i - 1])
+            c_i = float(s_closes[i])
+            l_i = float(s_lows[i])
+            # 確認破底：前日仍在 20 日前低之上，當日收盤明顯跌破 >0.5%
+            if prev_c >= prev_20_low and c_i < prev_20_low * 0.995 and (i - last_bd_i >= 8):
+                chart_markers.append({
+                    "time": s_dates[i],
+                    "position": "belowBar",
+                    "color": "#ef4444",
+                    "shape": "arrowDown",
+                    "text": "破底",
+                })
+                last_bd_i = i
+            # 破底翻：當日盤中破前 20 日低但收盤強勢站回，或前 1~3 日跌破後當日站回
+            elif (
+                (l_i < prev_20_low * 0.997 and c_i >= prev_20_low * 1.001)
+                or (prev_c < prev_20_low and c_i >= prev_20_low * 1.002 and i - last_bd_i <= 5)
+            ) and (i - last_sp_i >= 8):
+                chart_markers.append({
+                    "time": s_dates[i],
+                    "position": "belowBar",
+                    "color": "#22c55e",
+                    "shape": "arrowUp",
+                    "text": "破底翻",
+                })
+                last_sp_i = i
+
+    res = {
+        "state": state,
+        "label": label,
+        "tone": tone,
+        "dow_structure": dow_structure,
+        "ref_low": _r(ref_low, 2),
+        "ref_low_date": ref_low_date,
+        "ref_high": _r(ref_high, 2),
+        "dist_to_low_pct": _r(dist_to_low_pct, 2),
+        "broke_20d_low": bool(broke_20d_low),
+        "broke_60d_low": bool(broke_60d_low),
+        "days_below": int(days_below),
+        "vol_confirm": vol_confirm,
+        "has_bull_div": has_bull_div,
+        "detail": detail,
+    }
+    return res, chart_markers
 
 
 def extract_ta_summary(
@@ -433,6 +737,60 @@ def extract_ta_summary(
             "detail": d["detail"],
         })
 
+    # ── 6.5 ADX 趨勢強度 ──
+    adx_val = _r(curr["ADX14"], 1) if "ADX14" in curr.index else None
+    pdi_val = _r(curr["Plus_DI14"], 1) if "Plus_DI14" in curr.index else None
+    mdi_val = _r(curr["Minus_DI14"], 1) if "Minus_DI14" in curr.index else None
+    if adx_val is None:
+        adx_regime = "—"
+    elif adx_val >= 30:
+        adx_regime = "強多趨勢" if (pdi_val is not None and mdi_val is not None and pdi_val >= mdi_val) else "強空趨勢"
+    elif adx_val >= 20:
+        adx_regime = "偏多趨勢" if (pdi_val is not None and mdi_val is not None and pdi_val >= mdi_val) else "偏空趨勢"
+    else:
+        adx_regime = "盤整震盪"
+    adx_info = {"adx": adx_val, "plus_di": pdi_val, "minus_di": mdi_val, "regime": adx_regime}
+
+    # ── 6.6 週 K 趨勢濾網 ──
+    weekly_info = compute_weekly_trend(df_ind)
+
+    # ── 6.7 線圖破底／破底翻／高低點結構偵測 ──
+    structure_info, chart_markers = detect_breakdown_structure(df_ind, divs=divs, adx_info=adx_info)
+    st_state = structure_info.get("state")
+    if st_state == "confirmed_breakdown":
+        ta_signals.append({
+            "index_name": name,
+            "symbol": symbol,
+            "type": "structure_breakdown",
+            "direction": "bear",
+            "severity": "critical",
+            "ma": "STRUCTURE",
+            "title": f"{prefix}{structure_info['label']}",
+            "detail": structure_info["detail"],
+        })
+    elif st_state == "spring":
+        ta_signals.append({
+            "index_name": name,
+            "symbol": symbol,
+            "type": "structure_spring",
+            "direction": "bull",
+            "severity": "high",
+            "ma": "STRUCTURE",
+            "title": f"{prefix}出現破底翻（站回前低）",
+            "detail": structure_info["detail"],
+        })
+    elif st_state == "testing_support" and (structure_info.get("dist_to_low_pct") or 99) <= 1.5:
+        ta_signals.append({
+            "index_name": name,
+            "symbol": symbol,
+            "type": "testing_support",
+            "direction": "bear",
+            "severity": "medium",
+            "ma": "STRUCTURE",
+            "title": f"{prefix}逼近前波段低點警戒",
+            "detail": structure_info["detail"],
+        })
+
     # ── 7. K 線圖序列（供 Lightweight Charts 使用）──
     price_history = []
     if include_chart_history:
@@ -468,6 +826,10 @@ def extract_ta_summary(
         "volume": vol_info,
         "support_resistance": sr_info,
         "divergences": divs,
+        "adx": adx_info,
+        "weekly": weekly_info,
+        "structure": structure_info,
+        "chart_markers": chart_markers,
         "ta_signals": ta_signals,
         "price_history": price_history,
     }

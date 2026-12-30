@@ -377,7 +377,11 @@ def analyze_index_trend(idx_meta: dict, return_raw_df: bool = False) -> dict:
             "volume": ta_summary["volume"],
             "support_resistance": ta_summary["support_resistance"],
             "divergences": ta_summary["divergences"],
+            "adx": ta_summary["adx"],
+            "weekly": ta_summary["weekly"],
+            "structure": ta_summary["structure"],
         },
+        "chart_markers": ta_summary.get("chart_markers", []),
         "price_history": ta_summary["price_history"],
         "signals": all_signals,
         "error": None,
@@ -788,6 +792,268 @@ def fetch_tw_chips_sentiment(return_raw: bool = False) -> dict:
 
 
 # ============================================================
+# 4.5 大盤結構強化：市場廣度 (TWSE) / 選擇權 P/C (TAIFEX) / 全市場估值 / 拉積盤偵測
+# ============================================================
+def _parse_twse_count_pair(text: str) -> tuple[int, int]:
+    """解析 TWSE 如 '521(16)' 或 '1,096' 為 (主數量, 括號內漲跌停數)。"""
+    s = str(text or "").replace(",", "").strip()
+    m = re.match(r"(\d+)\s*\((\d+)\)", s)
+    if m:
+        return int(m.group(1)), int(m.group(2))
+    m2 = re.match(r"(\d+)", s)
+    return (int(m2.group(1)), 0) if m2 else (0, 0)
+
+
+def fetch_tw_market_breadth() -> Optional[dict]:
+    """從 TWSE MI_INDEX 取得上市股票漲跌家數、漲跌停數與成交金額（自動回溯最近交易日）。"""
+    now = datetime.now(TW_TZ)
+    for back in range(5):
+        dt = now - timedelta(days=back)
+        if dt.weekday() >= 5:
+            continue
+        date_param = dt.strftime("%Y%m%d")
+        try:
+            resp = requests.get(
+                "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX",
+                params={"type": "MS", "date": date_param, "response": "json"},
+                headers=YAHOO_HEADERS,
+                timeout=10,
+            )
+            if resp.status_code != 200:
+                continue
+            body = resp.json()
+            tables = body.get("tables") or []
+            up_cnt = down_cnt = flat_cnt = limit_up = limit_down = 0
+            turnover_b = None
+            found_breadth = False
+
+            for t in tables:
+                if not isinstance(t, dict):
+                    continue
+                title = str(t.get("title", ""))
+                rows = t.get("data") or []
+                if "漲跌證券數合計" in title and rows:
+                    for row in rows:
+                        if len(row) < 3:
+                            continue
+                        lbl = str(row[0])
+                        stock_col = str(row[2])  # 第 3 欄為「股票」不含權證雜訊
+                        if "上漲" in lbl:
+                            up_cnt, limit_up = _parse_twse_count_pair(stock_col)
+                            found_breadth = True
+                        elif "下跌" in lbl:
+                            down_cnt, limit_down = _parse_twse_count_pair(stock_col)
+                        elif "持平" in lbl:
+                            flat_cnt, _ = _parse_twse_count_pair(stock_col)
+                elif "大盤統計資訊" in title and rows:
+                    for row in rows:
+                        if len(row) >= 2 and "總計" in str(row[0]):
+                            try:
+                                turnover_b = _safe_round(float(str(row[1]).replace(",", "")) / 1e8, 1)
+                            except Exception:
+                                pass
+
+            if found_breadth and (up_cnt + down_cnt) > 0:
+                adv_ratio = _safe_round(up_cnt / (up_cnt + down_cnt) * 100.0, 1)
+                if adv_ratio >= 65:
+                    status, tone = "普漲多頭", "bull"
+                elif adv_ratio >= 55:
+                    status, tone = "偏多擴散", "bull"
+                elif adv_ratio >= 45:
+                    status, tone = "漲跌互見", "neutral"
+                elif adv_ratio >= 35:
+                    status, tone = "偏空壓抑", "bear"
+                else:
+                    status, tone = "普跌賣壓", "bear"
+                return {
+                    "date": dt.strftime("%Y-%m-%d"),
+                    "up": up_cnt,
+                    "limit_up": limit_up,
+                    "down": down_cnt,
+                    "limit_down": limit_down,
+                    "flat": flat_cnt,
+                    "advance_ratio_pct": adv_ratio,
+                    "turnover_b": turnover_b,
+                    "status": status,
+                    "tone": tone,
+                }
+        except Exception as e:
+            print(f"⚠️ TWSE 市場廣度 ({date_param}) 抓取失敗: {e}")
+    return None
+
+
+def fetch_tw_put_call_ratio() -> Optional[dict]:
+    """從 TAIFEX OpenAPI 取得台指選擇權 Put/Call 未平倉比與成交量比（含日變動與 5 日變動）。"""
+    try:
+        resp = requests.get("https://openapi.taifex.com.tw/v1/PutCallRatio", headers=YAHOO_HEADERS, timeout=10)
+        if resp.status_code != 200:
+            return None
+        rows = resp.json()
+        if not isinstance(rows, list) or not rows:
+            return None
+
+        # TAIFEX OpenAPI 依日期由新到舊排列，先保險排序
+        parsed = []
+        for r in rows:
+            d_raw = str(r.get("Date", "")).strip()
+            oi_r = _safe_round(r.get("PutCallOIRatio%"), 2)
+            vol_r = _safe_round(r.get("PutCallVolumeRatio%"), 2)
+            if len(d_raw) == 8 and oi_r is not None:
+                d_fmt = f"{d_raw[:4]}-{d_raw[4:6]}-{d_raw[6:]}"
+                parsed.append({
+                    "date": d_fmt,
+                    "oi_ratio": oi_r,
+                    "vol_ratio": vol_r,
+                    "put_oi": int(float(r.get("PutOI") or 0)),
+                    "call_oi": int(float(r.get("CallOI") or 0)),
+                })
+        if not parsed:
+            return None
+
+        parsed.sort(key=lambda x: x["date"])
+        latest = parsed[-1]
+        chg_1d = _safe_round(latest["oi_ratio"] - parsed[-2]["oi_ratio"], 2) if len(parsed) >= 2 else None
+        chg_5d = _safe_round(latest["oi_ratio"] - parsed[-6]["oi_ratio"], 2) if len(parsed) >= 6 else None
+
+        oi_val = latest["oi_ratio"]
+        if oi_val >= 120:
+            status, tone = "多方強力支撐", "bull"
+        elif oi_val >= 100:
+            status, tone = "偏多護城河", "bull"
+        elif oi_val >= 85:
+            status, tone = "中性偏空警戒", "neutral"
+        else:
+            status, tone = "空方主導警戒", "bear"
+
+        return {
+            "date": latest["date"],
+            "oi_ratio": oi_val,
+            "vol_ratio": latest["vol_ratio"],
+            "chg_1d": chg_1d,
+            "chg_5d": chg_5d,
+            "put_oi": latest["put_oi"],
+            "call_oi": latest["call_oi"],
+            "status": status,
+            "tone": tone,
+        }
+    except Exception as e:
+        print(f"⚠️ TAIFEX Put/Call Ratio 抓取失敗: {e}")
+    return None
+
+
+def fetch_tw_market_valuation() -> Optional[dict]:
+    """從 TWSE OpenAPI BWIBBU_ALL 計算上市全市場中位數 P/E、P/B、殖利率與低估值家數佔比。"""
+    try:
+        resp = requests.get("https://openapi.twse.com.tw/v1/exchangeReport/BWIBBU_ALL", headers=YAHOO_HEADERS, timeout=12)
+        if resp.status_code != 200:
+            return None
+        rows = resp.json()
+        if not isinstance(rows, list) or not rows:
+            return None
+
+        pes, pbs, yields = [], [], []
+        roc_date = ""
+        for r in rows:
+            if not roc_date and r.get("Date"):
+                roc_date = str(r["Date"]).strip()
+            try:
+                pe = float(r.get("PEratio") or 0)
+                if 0 < pe < 200:
+                    pes.append(pe)
+            except Exception:
+                pass
+            try:
+                pb = float(r.get("PBratio") or 0)
+                if 0 < pb < 50:
+                    pbs.append(pb)
+            except Exception:
+                pass
+            try:
+                dy = float(r.get("DividendYield") or 0)
+                if 0 < dy < 30:
+                    yields.append(dy)
+            except Exception:
+                pass
+
+        if not pes or not pbs:
+            return None
+
+        med_pe = _safe_round(float(np.median(pes)), 2)
+        med_pb = _safe_round(float(np.median(pbs)), 2)
+        med_dy = _safe_round(float(np.median(yields)), 2) if yields else None
+        low_pe_pct = _safe_round(sum(1 for x in pes if x < 15.0) / len(pes) * 100.0, 1)
+        low_pb_pct = _safe_round(sum(1 for x in pbs if x < 1.5) / len(pbs) * 100.0, 1)
+
+        # 民國日期如 1151229 -> 2026-12-29
+        date_fmt = roc_date
+        if len(roc_date) == 7 and roc_date.isdigit():
+            date_fmt = f"{int(roc_date[:3]) + 1911}-{roc_date[3:5]}-{roc_date[5:]}"
+
+        if med_pe <= 14.0:
+            status, tone = "估值偏低(具安全邊際)", "bull"
+        elif med_pe <= 20.0:
+            status, tone = "估值合理區間", "neutral"
+        else:
+            status, tone = "估值偏高(留意回檔)", "bear"
+
+        return {
+            "date": date_fmt,
+            "sample_count": len(pes),
+            "median_pe": med_pe,
+            "median_pb": med_pb,
+            "median_yield": med_dy,
+            "low_pe_pct": low_pe_pct,
+            "low_pb_pct": low_pb_pct,
+            "status": status,
+            "tone": tone,
+        }
+    except Exception as e:
+        print(f"⚠️ TWSE 全市場估值抓取失敗: {e}")
+    return None
+
+
+def _compute_tw_cap_divergence(raw_indices_dfs: dict[str, pd.DataFrame]) -> Optional[dict]:
+    """比較加權 (^TWII) 與櫃買 (^TWOII) 5日／20日報酬差，偵測『拉積盤（權值撐盤、中小轉弱）』背離。"""
+    df_tw = raw_indices_dfs.get("^TWII")
+    df_otc = raw_indices_dfs.get("^TWOII")
+    if df_tw is None or df_otc is None or len(df_tw) < 22 or len(df_otc) < 22:
+        return None
+
+    c_tw = df_tw["Close"].astype(float)
+    c_otc = df_otc["Close"].astype(float)
+    tw_5 = (float(c_tw.iloc[-1]) / float(c_tw.iloc[-6]) - 1.0) * 100.0
+    tw_20 = (float(c_tw.iloc[-1]) / float(c_tw.iloc[-21]) - 1.0) * 100.0
+    otc_5 = (float(c_otc.iloc[-1]) / float(c_otc.iloc[-6]) - 1.0) * 100.0
+    otc_20 = (float(c_otc.iloc[-1]) / float(c_otc.iloc[-21]) - 1.0) * 100.0
+
+    sp_5 = tw_5 - otc_5
+    sp_20 = tw_20 - otc_20
+
+    if (tw_20 > 1.0 and otc_20 < -1.0) or (sp_20 >= 5.0 and otc_20 < 0.0):
+        status, tone, alert_flag = "拉積盤警戒（權值撐・中小弱）", "bear", True
+    elif sp_20 <= -3.0 and otc_20 > 0.0:
+        status, tone, alert_flag = "內資活絡（中小型領漲）", "bull", False
+    elif tw_20 < -2.0 and otc_20 < -2.0:
+        status, tone, alert_flag = "權值與中小同步走弱", "bear", False
+    elif tw_20 > 2.0 and otc_20 > 2.0:
+        status, tone, alert_flag = "權值與中小同步走強", "bull", False
+    else:
+        status, tone, alert_flag = "權值中小均衡輪動", "neutral", False
+
+    return {
+        "twii_5d": _safe_round(tw_5, 2),
+        "twoii_5d": _safe_round(otc_5, 2),
+        "spread_5d": _safe_round(sp_5, 2),
+        "twii_20d": _safe_round(tw_20, 2),
+        "twoii_20d": _safe_round(otc_20, 2),
+        "spread_20d": _safe_round(sp_20, 2),
+        "status": status,
+        "tone": tone,
+        "divergence_warning": alert_flag,
+    }
+
+
+# ============================================================
 # 5. 綜合市場情緒分析主函式
 # ============================================================
 def analyze_market_sentiment(save_json: bool = True) -> dict:
@@ -796,13 +1062,16 @@ def analyze_market_sentiment(save_json: bool = True) -> dict:
     timestamp_str = now.strftime("%Y-%m-%d %H:%M (UTC+8)")
 
     # 並行抓取所有來源（保留原始歷史 DataFrame 供近一年準確度回測共享，避免重複請求）
-    with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
         idx_futs = {ex.submit(analyze_index_trend, meta, True): meta["symbol"] for meta in MONITORED_INDICES}
         f_vix = ex.submit(fetch_vix_sentiment, True)
         f_cnn = ex.submit(fetch_cnn_fear_greed, True)
         f_hy = ex.submit(fetch_fred_latest, "BAMLH0A0HYM2", 45, True)
         f_spread = ex.submit(fetch_fred_latest, "T10Y2Y")
         f_chips = ex.submit(fetch_tw_chips_sentiment, True)
+        f_breadth = ex.submit(fetch_tw_market_breadth)
+        f_pcr = ex.submit(fetch_tw_put_call_ratio)
+        f_val = ex.submit(fetch_tw_market_valuation)
 
         idx_results_map = {}
         raw_indices_dfs: dict[str, pd.DataFrame] = {}
@@ -824,6 +1093,18 @@ def analyze_market_sentiment(save_json: bool = True) -> dict:
 
         tw_chips = f_chips.result()
         raw_chips_tuple = tw_chips.pop("_raw", None)
+
+        tw_breadth = f_breadth.result()
+        tw_pcr = f_pcr.result()
+        tw_valuation = f_val.result()
+
+    tw_cap_div = _compute_tw_cap_divergence(raw_indices_dfs)
+    market_internals = {
+        "breadth": tw_breadth,
+        "put_call_ratio": tw_pcr,
+        "valuation": tw_valuation,
+        "cap_divergence": tw_cap_div,
+    }
 
     indices = [idx_results_map[m["symbol"]] for m in MONITORED_INDICES]
 
@@ -920,6 +1201,46 @@ def analyze_market_sentiment(save_json: bool = True) -> dict:
             "detail": f"狀態：{vix['status']}，市場避險情緒明顯升溫",
         })
 
+    # 多指數同步破底／市場內部結構預警
+    bd_indices = [
+        idx["name"]
+        for idx in indices
+        if not idx.get("error") and idx.get("ta", {}).get("structure", {}).get("state") == "confirmed_breakdown"
+    ]
+    if len(bd_indices) >= 2:
+        alerts.append({
+            "index_name": "多市場共振",
+            "symbol": "STRUCTURE",
+            "type": "multi_index_breakdown",
+            "direction": "bear",
+            "severity": "critical",
+            "ma": "",
+            "title": f"跨市場同步破底警戒（{len(bd_indices)} 大指數）",
+            "detail": f"{'、'.join(bd_indices)} 同步確認跌破前波段低點，留意系統性下殺風險",
+        })
+    if tw_pcr and tw_pcr.get("oi_ratio") is not None and tw_pcr["oi_ratio"] < 85.0:
+        alerts.append({
+            "index_name": "選擇權籌碼",
+            "symbol": "TXO",
+            "type": "pcr_bearish",
+            "direction": "bear",
+            "severity": "high",
+            "ma": "",
+            "title": f"台指選擇權 P/C 未平倉比偏空 ({tw_pcr['oi_ratio']}%)",
+            "detail": f"低於 85% 警戒線（{tw_pcr['status']}），空方力道主導、防破底加速",
+        })
+    if tw_cap_div and tw_cap_div.get("divergence_warning"):
+        alerts.append({
+            "index_name": "市場廣度",
+            "symbol": "BREADTH",
+            "type": "cap_divergence",
+            "direction": "bear",
+            "severity": "medium",
+            "ma": "",
+            "title": "拉積盤結構背離警戒",
+            "detail": f"加權 20日 {tw_cap_div['twii_20d']:+.1f}% vs 櫃買 {tw_cap_div['twoii_20d']:+.1f}%（差 {tw_cap_div['spread_20d']:+.1f}%），中小型股明顯轉弱",
+        })
+
     # 依嚴重度排序（critical > high > medium）
     sev_order = {"critical": 0, "high": 1, "medium": 2}
     alerts.sort(key=lambda a: sev_order.get(a.get("severity", "medium"), 3))
@@ -944,6 +1265,7 @@ def analyze_market_sentiment(save_json: bool = True) -> dict:
         },
         "indices": indices,
         "tw_chips": tw_chips,
+        "market_internals": market_internals,
         "alerts": alerts,
     }
 
@@ -1041,14 +1363,41 @@ def format_telegram_message(data: dict, session_label: str = "市場情緒與大
         k_s = f"K{kd['k']:.0f}/D{kd['d']:.0f}" if kd.get("k") is not None and kd.get("d") is not None else "—"
         sup_s = f"{sr['support']:,.0f}" if sr.get("support") else "—"
         res_s = f"{sr['resistance']:,.0f}" if sr.get("resistance") else "—"
+        st = ta.get("structure", {})
+        adx = ta.get("adx", {})
+        wk = ta.get("weekly", {})
+        st_s = st.get("label", "—")
+        adx_s = f"ADX {adx['adx']:.0f}({adx.get('regime', '')})" if adx.get("adx") is not None else "ADX —"
         ta_lines.append(
-            f"  • {idx['name']}：MACD {macd.get('status', '—')}｜KD {k_s}({kd.get('zone', '—')})"
-            f"｜布林 {bb.get('status', '—')}｜撐 {sup_s} / 壓 {res_s}"
+            f"  • {idx['name']}：{st_s}｜{wk.get('status', '—')}｜{adx_s}"
+            f"｜MACD {macd.get('status', '—')}｜KD {k_s}｜撐 {sup_s} / 壓 {res_s}"
         )
     if ta_lines:
         lines.append("")
-        lines.append("📐 關鍵大盤技術分析：")
+        lines.append("📐 關鍵大盤技術與破底結構：")
         lines.extend(ta_lines)
+
+    # 市場廣度與內部結構摘要
+    internals = data.get("market_internals") or {}
+    br = internals.get("breadth")
+    pcr = internals.get("put_call_ratio")
+    val = internals.get("valuation")
+    cdiv = internals.get("cap_divergence")
+    if any([br, pcr, val, cdiv]):
+        lines.append("")
+        lines.append("🔎 台股市場廣度與估值結構：")
+        if br:
+            lines.append(
+                f"  • 漲跌家數({br['date']})：漲 {br['up']}(漲停{br['limit_up']}) / 跌 {br['down']}(跌停{br['limit_down']})｜上漲比 {br['advance_ratio_pct']}% ({br['status']})"
+            )
+        if pcr:
+            c1 = f" ({pcr['chg_1d']:+.1f}%)" if pcr.get("chg_1d") is not None else ""
+            lines.append(f"  • 選擇權 P/C 未平倉比({pcr['date']})：{pcr['oi_ratio']}%{c1} — {pcr['status']}")
+        if val:
+            dy_s = f" · 殖利率 {val['median_yield']}%" if val.get("median_yield") is not None else ""
+            lines.append(f"  • 上市中位數估值：PE {val['median_pe']}x · PB {val['median_pb']}x{dy_s}（{val['status']}）")
+        if cdiv:
+            lines.append(f"  • 權值 vs 中小(20日)：加權 {cdiv['twii_20d']:+.1f}% vs 櫃買 {cdiv['twoii_20d']:+.1f}% — {cdiv['status']}")
 
     # 全球情緒細項
     lines.append("")

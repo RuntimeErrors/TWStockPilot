@@ -696,7 +696,7 @@ def render_sentiment_section(sentiment: dict, backtest: dict = None) -> str:
             ma_rows += f"""
             <tr>
                 <td><strong>{idx.get('name', '')}</strong><div class="sym-sub">{idx.get('symbol', '')}</div></td>
-                <td colspan="13" style="color:#8b949e;">暫無資料（{idx.get('error')}）</td>
+                <td colspan="15" style="color:#8b949e;">暫無資料（{idx.get('error')}）</td>
             </tr>"""
             ma_mobile_cards += f"""
             <div class="idx-m-card">
@@ -739,7 +739,7 @@ def render_sentiment_section(sentiment: dict, backtest: dict = None) -> str:
                 ma_cells += f"<td class='num-cell'><span class='{c_cls}'>{dot} {val:,.0f}</span><div class='bias-sub'>{b_txt}</div></td>"
                 ma_m_pills += f"<div class='idx-m-pill'><span class='idx-m-plbl'>{s_lbl}</span><strong class='{c_cls}'>{dot}{b_txt}</strong><span class='idx-m-pval'>{val:,.0f}</span></div>"
 
-        # 技術指標細項（MACD / KD / 布林 / 支撐壓力 / 量價 / 背離）
+        # 技術指標細項（MACD / KD / 布林 / 支撐壓力 / 量價 / 背離 / ADX / 週線 / 破底結構）
         ta = idx.get("ta", {})
         macd = ta.get("macd", {})
         kd = ta.get("kd", {})
@@ -747,6 +747,24 @@ def render_sentiment_section(sentiment: dict, backtest: dict = None) -> str:
         vol = ta.get("volume", {})
         sr = ta.get("support_resistance", {})
         divs = ta.get("divergences", [])
+        adx = ta.get("adx", {})
+        wk = ta.get("weekly", {})
+        struct = ta.get("structure", {})
+
+        st_label = struct.get("label", "—")
+        st_tone = struct.get("tone", "neutral")
+        st_cls = "badge-bear" if st_tone == "bear" else ("badge-bull" if st_tone == "bull" else "badge-neutral")
+        st_dist = struct.get("dist_to_low_pct")
+        st_dist_txt = f"距前低 {st_dist:+.1f}%" if st_dist is not None else ""
+        dow_txt = struct.get("dow_structure", "—")
+        struct_cell = f"<td><span class='trend-badge {st_cls}'>{st_label}</span><div class='bias-sub'>{st_dist_txt} · {dow_txt.split(' ')[0]}</div></td>"
+
+        adx_v = adx.get("adx")
+        adx_reg = adx.get("regime", "—")
+        wk_st = wk.get("status", "—")
+        wk_cls = "ma-above" if wk.get("tone") == "bull" else ("ma-below" if wk.get("tone") == "bear" else "muted")
+        adx_txt = f"ADX {adx_v:.0f} ({adx_reg})" if adx_v is not None else "ADX —"
+        adx_wk_cell = f"<td class='num-cell'><span class='{wk_cls}'>{wk_st}</span><div class='bias-sub'>{adx_txt}</div></td>"
 
         macd_hist = macd.get("hist")
         macd_status = macd.get("status", "—")
@@ -797,7 +815,24 @@ def render_sentiment_section(sentiment: dict, backtest: dict = None) -> str:
 
         hist_list = idx.get("price_history", [])
         if hist_list:
-            index_chart_data[chart_key] = {"name": idx["name"], "symbol": idx["symbol"], "history": hist_list}
+            index_chart_data[chart_key] = {
+                "name": idx["name"],
+                "symbol": idx["symbol"],
+                "history": hist_list,
+                "ref_low": struct.get("ref_low"),
+                "ref_low_date": struct.get("ref_low_date"),
+                "ref_high": struct.get("ref_high"),
+                "markers": idx.get("chart_markers", []),
+            }
+
+        struct_detail_txt = struct.get("detail") or "—"
+        wk_kd_txt = f"週K {wk['k']:.0f}/D {wk['d']:.0f}" if (wk.get("k") is not None and wk.get("d") is not None) else ""
+        wk_ma20_txt = f"週MA20 {wk['ma20']:,.0f}" if wk.get("ma20") is not None else ""
+        adx_detail_txt = (
+            f"ADX {adx_v:.1f} (+DI {adx['plus_di']:.1f} / -DI {adx['minus_di']:.1f} · {adx_reg})"
+            if adx_v is not None and adx.get("plus_di") is not None and adx.get("minus_di") is not None
+            else adx_txt
+        )
 
         ma_rows += f"""
         <tr class="idx-clickable" onclick="toggleIndexChart('{chart_key}')">
@@ -807,6 +842,8 @@ def render_sentiment_section(sentiment: dict, backtest: dict = None) -> str:
                 <div style="color:{chg_color};font-size:0.78rem;font-weight:600;">{chg_sign}{chg_pct:.2f}%</div>
             </td>
             <td><span class="trend-badge {trend_cls}">{trend_txt}</span></td>
+            {struct_cell}
+            {adx_wk_cell}
             {ma_cells}
             <td class="num-cell">{rsi_str}</td>
             {macd_cell}
@@ -816,8 +853,11 @@ def render_sentiment_section(sentiment: dict, backtest: dict = None) -> str:
             <td>{sig_badges}</td>
         </tr>
         <tr id="chart-row-{chart_key}" class="chart-drawer-row" style="display:none;">
-            <td colspan="14" style="padding:0;background:#0d1117;">
+            <td colspan="16" style="padding:0;background:#0d1117;">
                 <div class="ta-drawer-bar">
+                    <span><b>破底／結構</b>：{st_label}（{dow_txt}）— {struct_detail_txt}</span>
+                    <span><b>趨勢強度</b>：{adx_detail_txt}</span>
+                    <span><b>週線濾網</b>：{wk_st} {wk_ma20_txt} {wk_kd_txt}</span>
                     <span><b>MACD</b>：{dif_txt}（{macd_status}）</span>
                     <span><b>KD(9,3,3)</b>：{f'K {k_v:.1f} / D {d_v:.1f}' if k_v is not None and d_v is not None else '—'}（{kd.get('zone', '—')}）</span>
                     <span><b>布林通道</b>：{bb_range_txt}｜帶寬 {bw_txt}</span>
@@ -845,10 +885,19 @@ def render_sentiment_section(sentiment: dict, backtest: dict = None) -> str:
                     <div class="idx-m-chg" style="color:{chg_color};">{chg_sign}{chg_pct:.2f}% <span class="expand-arrow" id="m-arrow-{chart_key}">▼</span></div>
                 </div>
             </div>
+            <div class="idx-m-struct-bar struct-{st_tone}">
+                <div class="idx-m-struct-top">
+                    <span class="trend-badge {st_cls}">{st_label}</span>
+                    <span class="idx-m-dow">{dow_txt}</span>
+                </div>
+                <div class="idx-m-struct-detail">{struct_detail_txt}</div>
+            </div>
             <div class="idx-m-ma-grid">
                 {ma_m_pills}
             </div>
             <div class="idx-m-ta-grid">
+                <div><span>週線</span><strong class="{wk_cls}">{wk_st}</strong></div>
+                <div><span>趨勢強度</span><strong>{adx_txt}</strong></div>
                 <div><span>RSI14</span><strong>{rsi_str}</strong></div>
                 <div><span>MACD</span><strong class="{macd_cls}">{macd_status}</strong></div>
                 <div><span>KD</span><strong>{kd_m_txt}</strong></div>
@@ -856,9 +905,11 @@ def render_sentiment_section(sentiment: dict, backtest: dict = None) -> str:
                 <div class="idx-m-sr"><span>波段壓／撐</span><strong><span class="ma-below">{res_txt}</span> · <span class="ma-above">{sup_txt}</span></strong></div>
             </div>
             {f"<div class='idx-m-sigs'>{sig_badges}</div>" if idx_sigs else ""}
-            <button type="button" class="idx-m-toggle-btn" id="m-btn-{chart_key}" onclick="toggleMobileIndexChart('{chart_key}')">📈 展開互動 K 線圖</button>
+            <button type="button" class="idx-m-toggle-btn" id="m-btn-{chart_key}" onclick="toggleMobileIndexChart('{chart_key}')">📈 展開互動 K 線圖（含前低支撐線／破底標記）</button>
             <div id="m-chart-drawer-{chart_key}" class="idx-m-drawer" style="display:none;">
                 <div class="ta-drawer-bar">
+                    <span><b>趨勢強度</b>：{adx_detail_txt}</span>
+                    <span><b>週線</b>：{wk_st} {wk_ma20_txt} {wk_kd_txt}</span>
                     <span><b>MACD</b>：{dif_txt}</span>
                     <span><b>布林</b>：{bb_range_txt}（帶寬 {bw_txt}）</span>
                     <span><b>量比</b>：{vol_txt}</span>
@@ -946,6 +997,63 @@ def render_sentiment_section(sentiment: dict, backtest: dict = None) -> str:
             <div class="mini-sub">{m_sub}</div>
         </div>"""
 
+    # 3.5) 大盤結構強化卡片：市場廣度（漲跌家數）/ 選擇權 P/C Ratio / 拉積盤偵測 / 上市全市場估值
+    internals = sentiment.get("market_internals") or {}
+    br = internals.get("breadth")
+    pcr = internals.get("put_call_ratio")
+    mval = internals.get("valuation")
+    cdiv = internals.get("cap_divergence")
+
+    internals_cards = ""
+    if br:
+        adv_r = br.get("advance_ratio_pct") or 50.0
+        br_color = "#3fb950" if br.get("tone") == "bull" else ("#f85149" if br.get("tone") == "bear" else "#eab308")
+        turn_txt = f" ｜ 成交 {br['turnover_b']:,.0f}億" if br.get("turnover_b") else ""
+        internals_cards += f"""
+        <div class="sentiment-mini-card internal-card">
+            <div class="mini-label">📊 上市漲跌家數・市場廣度 ({br.get('date', '')})</div>
+            <div class="mini-val" style="color:{br_color}">{adv_r:.1f}% <span class="mini-unit">上漲比 · {br.get('status', '')}</span></div>
+            <div class="breadth-bar"><div class="breadth-up" style="width:{adv_r:.1f}%"></div><div class="breadth-down" style="width:{max(0.0, 100.0 - adv_r):.1f}%"></div></div>
+            <div class="mini-sub">漲 {br['up']} (漲停 {br['limit_up']}) · 跌 {br['down']} (跌停 {br['limit_down']}) · 平 {br['flat']}{turn_txt}</div>
+        </div>"""
+
+    if pcr:
+        oi_r = pcr.get("oi_ratio")
+        pcr_color = "#3fb950" if pcr.get("tone") == "bull" else ("#f85149" if pcr.get("tone") == "bear" else "#eab308")
+        c1_txt = f"日 {pcr['chg_1d']:+.1f}%" if pcr.get("chg_1d") is not None else ""
+        c5_txt = f" · 5日 {pcr['chg_5d']:+.1f}%" if pcr.get("chg_5d") is not None else ""
+        vr_txt = f" ｜ 成交量比 {pcr['vol_ratio']}%" if pcr.get("vol_ratio") is not None else ""
+        internals_cards += f"""
+        <div class="sentiment-mini-card internal-card">
+            <div class="mini-label">🎯 台指選擇權 Put/Call 未平倉比 ({pcr.get('date', '')})</div>
+            <div class="mini-val" style="color:{pcr_color}">{oi_r:.1f}% <span class="mini-unit">{pcr.get('status', '')}</span></div>
+            <div class="mini-sub">{c1_txt}{c5_txt}{vr_txt}</div>
+        </div>"""
+
+    if cdiv:
+        cd_color = "#3fb950" if cdiv.get("tone") == "bull" else ("#f85149" if cdiv.get("tone") == "bear" else "#eab308")
+        internals_cards += f"""
+        <div class="sentiment-mini-card internal-card">
+            <div class="mini-label">⚖️ 權值 vs 中小型（拉積盤偵測）</div>
+            <div class="mini-val" style="color:{cd_color};font-size:1.12rem;">{cdiv.get('status', '')}</div>
+            <div class="mini-sub">20日：加權 {cdiv['twii_20d']:+.1f}% vs 櫃買 {cdiv['twoii_20d']:+.1f}%（差 {cdiv['spread_20d']:+.1f}%）｜ 5日差 {cdiv['spread_5d']:+.1f}%</div>
+        </div>"""
+
+    if mval:
+        mv_color = "#3fb950" if mval.get("tone") == "bull" else ("#f85149" if mval.get("tone") == "bear" else "#eab308")
+        dy_txt = f" · 殖利率 {mval['median_yield']}%" if mval.get("median_yield") is not None else ""
+        internals_cards += f"""
+        <div class="sentiment-mini-card internal-card">
+            <div class="mini-label">💎 上市全市場中位數估值 ({mval.get('date', '')})</div>
+            <div class="mini-val" style="color:{mv_color}">PE {mval['median_pe']:.1f}x <span class="mini-unit">· PB {mval['median_pb']:.2f}x</span></div>
+            <div class="mini-sub">{mval.get('status', '')}{dy_txt} ｜ 低PE(&lt;15) {mval['low_pe_pct']}%</div>
+        </div>"""
+
+    internals_section = f"""
+        <div class="internals-grid">
+            {internals_cards}
+        </div>""" if internals_cards else ""
+
     return f"""
         {market_closed_banner}
         <div class="section-header">
@@ -990,7 +1098,9 @@ def render_sentiment_section(sentiment: dict, backtest: dict = None) -> str:
             {detail_cards}
         </div>
 
-        <div class="ma-table-hint">💡 點擊下方任一指數即可展開互動式 K 線圖（疊加 MA5～MA240、布林通道、成交量與技術分析明細）</div>
+        {internals_section}
+
+        <div class="ma-table-hint">💡 點擊下方任一指數即可展開互動式 K 線圖（疊加 MA5～MA240、布林通道、關鍵前低支撐線、破底／破底翻標記與 ADX／週線明細）</div>
         <div class="ma-table-wrap desktop-only">
             <table class="ma-table">
                 <thead>
@@ -998,6 +1108,8 @@ def render_sentiment_section(sentiment: dict, backtest: dict = None) -> str:
                         <th>指數</th>
                         <th class="num-cell">最新收盤</th>
                         <th>趨勢格局</th>
+                        <th>破底／結構</th>
+                        <th class="num-cell">週線／ADX</th>
                         <th class="num-cell">MA5</th>
                         <th class="num-cell">月線 MA20</th>
                         <th class="num-cell">季線 MA60</th>
@@ -2774,6 +2886,37 @@ CAPITAL_FLOW_CSS = """
             color: #8b949e;
             border: 1px solid #30363d;
         }
+        /* ── 大盤市場廣度／估值結構卡片與破底結構列 ── */
+        .internals-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+            gap: 1rem;
+            margin-bottom: 1.35rem;
+        }
+        .internal-card { border-top: 2.5px solid #30363d; }
+        .breadth-bar {
+            display: flex;
+            height: 7px;
+            border-radius: 999px;
+            overflow: hidden;
+            background: #21262d;
+            margin: 0.42rem 0 0.35rem;
+        }
+        .breadth-up { background: #3fb950; }
+        .breadth-down { background: #f85149; }
+        .idx-m-struct-bar {
+            margin: 0 0.85rem 0.6rem;
+            padding: 0.5rem 0.7rem;
+            border-radius: 8px;
+            background: #0d1117;
+            border: 1px solid #21262d;
+        }
+        .idx-m-struct-bar.struct-bear { border-left: 3px solid #f85149; background: rgba(248, 81, 73, 0.06); }
+        .idx-m-struct-bar.struct-bull { border-left: 3px solid #3fb950; background: rgba(63, 185, 80, 0.05); }
+        .idx-m-struct-bar.struct-neutral { border-left: 3px solid #eab308; background: rgba(234, 179, 8, 0.06); }
+        .idx-m-struct-top { display: flex; justify-content: space-between; align-items: center; gap: 0.4rem; flex-wrap: wrap; }
+        .idx-m-dow { font-size: 0.72rem; color: #8b949e; font-weight: 600; }
+        .idx-m-struct-detail { font-size: 0.72rem; color: #c9d1d9; margin-top: 0.25rem; line-height: 1.4; }
 
         /* ── 資金流向分頁樣式 ── */
         .cf-hero {
@@ -2930,6 +3073,7 @@ CAPITAL_FLOW_CSS = """
             .s5d-subs { display: none; }
             .s5d-holiday-bar { margin-top: 0.65rem; padding-top: 0.55rem; font-size: 0.72rem; }
             .s5d-h-pill { font-size: 0.68rem; padding: 2px 7px; }
+            .internals-grid { grid-template-columns: 1fr; gap: 0.65rem; margin-bottom: 1rem; }
         }
 """
 
@@ -3865,6 +4009,32 @@ def generate_html():
         candleSeries.setData(data.map(d => ({{
             time: d.date, open: d.open, high: d.high, low: d.low, close: d.close
         }})));
+
+        // 在 K 線圖上繪製關鍵前波段低點支撐線與前波段高點壓力線
+        if (entry.ref_low) {{
+            candleSeries.createPriceLine({{
+                price: Number(entry.ref_low),
+                color: 'rgba(34, 197, 94, 0.78)',
+                lineWidth: 1.5,
+                lineStyle: LightweightCharts.LineStyle.Dashed,
+                axisLabelVisible: true,
+                title: '前低支撐' + (entry.ref_low_date ? ' ' + entry.ref_low_date.slice(5) : ''),
+            }});
+        }}
+        if (entry.ref_high) {{
+            candleSeries.createPriceLine({{
+                price: Number(entry.ref_high),
+                color: 'rgba(248, 81, 73, 0.72)',
+                lineWidth: 1.2,
+                lineStyle: LightweightCharts.LineStyle.Dashed,
+                axisLabelVisible: true,
+                title: '前高壓力',
+            }});
+        }}
+        // 疊加近半年『🔻破底』與『⚡破底翻』K 線標記點
+        if (entry.markers && entry.markers.length && typeof LightweightCharts.createSeriesMarkers === 'function') {{
+            LightweightCharts.createSeriesMarkers(candleSeries, entry.markers);
+        }}
 
         const hasVol = data.some(d => d.volume && d.volume > 0);
         if (hasVol) {{
