@@ -4,6 +4,7 @@ import re
 import shutil
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
+from typing import Optional
 import requests
 import json
 import concurrent.futures
@@ -341,6 +342,20 @@ def load_or_compute_sentiment():
         return None
 
 
+TW_FIXED_HOLIDAYS = {
+    (1, 1): "元旦",
+    (2, 28): "和平紀念日",
+    (4, 4): "兒童節",
+    (4, 5): "清明節",
+    (5, 1): "勞動節",
+    (9, 28): "教師節",
+    (10, 10): "國慶日",
+    (10, 25): "光復節",
+    (12, 25): "行憲紀念日",
+}
+_TW_WEEKDAYS = ("一", "二", "三", "四", "五", "六", "日")
+
+
 def _sentiment_short_meta(val: float) -> tuple[str, str, str]:
     """回傳 (色碼, 完整等級, 手機精簡等級)。"""
     if val < 25:
@@ -352,6 +367,97 @@ def _sentiment_short_meta(val: float) -> tuple[str, str, str]:
     if val < 75:
         return "#22c55e", "偏向樂觀", "樂觀"
     return "#10b981", "極度貪婪", "貪婪"
+
+
+def _detect_today_market_closed(sentiment: dict) -> Optional[dict]:
+    """判斷今日（台北時間）台股是否休市（週末、固定國定假日，或盤後無當日交易資料）。"""
+    now = datetime.now(TW_TZ)
+    today_str = now.strftime("%Y-%m-%d")
+    wd = now.weekday()
+    md_str = f"{now.month:02d}/{now.day:02d}({_TW_WEEKDAYS[wd]})"
+
+    twii_date = ""
+    for idx in (sentiment or {}).get("indices") or []:
+        if idx.get("symbol") == "^TWII" and idx.get("date"):
+            twii_date = str(idx["date"])
+            break
+
+    if wd >= 5:
+        return {"reason": f"{md_str} 週末休市", "latest_trade_date": twii_date}
+
+    fixed_name = TW_FIXED_HOLIDAYS.get((now.month, now.day))
+    if fixed_name:
+        return {"reason": f"{md_str} {fixed_name}休市", "latest_trade_date": twii_date}
+
+    # 平日若已過 13:45（台股收盤後）且 ^TWII 最新日期仍早於今日，自動判定為國定假日／補假／颱風假休市
+    if (now.hour > 13 or (now.hour == 13 and now.minute >= 45)) and twii_date and twii_date < today_str:
+        return {"reason": f"{md_str} 國定假日／休市", "latest_trade_date": twii_date}
+
+    return None
+
+
+def _summarize_gap_holidays(trading_dates: list) -> list:
+    """掃描近 5 個交易日區間（含至今日若休市）內所有休市日，區分平日國定假日與週末。"""
+    parsed = []
+    for ds in trading_dates:
+        try:
+            parsed.append(datetime.strptime(ds[:10], "%Y-%m-%d").date())
+        except Exception:
+            continue
+    if not parsed:
+        return []
+
+    trade_set = set(parsed)
+    start_d = min(parsed)
+    now_tw = datetime.now(TW_TZ)
+    today_d = now_tw.date()
+    end_d = max(parsed)
+    # 若今日本身休市（週末／固定假日／盤後仍無今日交易），一併納入休市區間提示
+    if today_d > end_d and (
+        today_d.weekday() >= 5
+        or (today_d.month, today_d.day) in TW_FIXED_HOLIDAYS
+        or (now_tw.hour > 13 or (now_tw.hour == 13 and now_tw.minute >= 45))
+    ):
+        end_d = today_d
+
+    # 收集區間內所有非交易日
+    missing_days = []
+    cur = start_d
+    while cur <= end_d:
+        if cur not in trade_set:
+            missing_days.append(cur)
+        cur += timedelta(days=1)
+
+    if not missing_days:
+        return []
+
+    tags = []
+    i = 0
+    while i < len(missing_days):
+        d = missing_days[i]
+        wd = d.weekday()
+        if wd < 5:
+            h_name = TW_FIXED_HOLIDAYS.get((d.month, d.day), "國定假日／休市")
+            suffix = "休市" if not h_name.endswith("休市") else ""
+            tags.append({
+                "kind": "holiday",
+                "text": f"{d.month:02d}/{d.day:02d}({_TW_WEEKDAYS[wd]}) {h_name}{suffix}",
+            })
+            i += 1
+        else:
+            # 連續的週六＋週日合併顯示
+            j = i
+            while j + 1 < len(missing_days) and missing_days[j + 1].weekday() >= 5 and (missing_days[j + 1] - missing_days[j]).days == 1:
+                j += 1
+            d_end = missing_days[j]
+            if i == j:
+                txt = f"{d.month:02d}/{d.day:02d}({_TW_WEEKDAYS[wd]}) 週末休市"
+            else:
+                txt = f"{d.month:02d}/{d.day:02d}({_TW_WEEKDAYS[wd]})～{d_end.month:02d}/{d_end.day:02d}({_TW_WEEKDAYS[d_end.weekday()]}) 週末休市"
+            tags.append({"kind": "weekend", "text": txt})
+            i = j + 1
+
+    return tags
 
 
 def _build_recent_5d_sentiment(sentiment: dict, backtest: dict) -> list:
@@ -431,12 +537,28 @@ def _render_recent_5d_html(items: list) -> str:
         trend_txt = f"近{len(items)}日 {net_diff:+.1f}（持平 →）"
 
     day_cards = ""
+    prev_dt = None
     for it in items:
         sc = float(it["score"])
         color, full_lvl, short_lvl = _sentiment_short_meta(sc)
         bar_h = max(8.0, min(100.0, sc))
         date_str = it["date"]
         short_date = date_str[5:].replace("-", "/") if len(date_str) >= 10 else date_str
+        wd_txt = ""
+        has_weekday_holiday_before = False
+        try:
+            cur_dt = datetime.strptime(date_str[:10], "%Y-%m-%d").date()
+            wd_txt = f"({_TW_WEEKDAYS[cur_dt.weekday()]})"
+            if prev_dt is not None and (cur_dt - prev_dt).days > 1:
+                chk = prev_dt + timedelta(days=1)
+                while chk < cur_dt:
+                    if chk.weekday() < 5:
+                        has_weekday_holiday_before = True
+                        break
+                    chk += timedelta(days=1)
+            prev_dt = cur_dt
+        except Exception:
+            pass
 
         delta = it.get("delta")
         if delta is None:
@@ -449,11 +571,12 @@ def _render_recent_5d_html(items: list) -> str:
             return f"{v:.0f}" if isinstance(v, (int, float)) else "—"
 
         latest_cls = " is-latest" if it.get("is_latest") else ""
+        gap_cls = " after-holiday" if has_weekday_holiday_before else ""
         latest_tag = "<span class='s5d-latest-tag'>最新</span>" if it.get("is_latest") else ""
 
         day_cards += f"""
-            <div class="s5d-col{latest_cls}">
-                <div class="s5d-date">{short_date}{latest_tag}</div>
+            <div class="s5d-col{latest_cls}{gap_cls}">
+                <div class="s5d-date">{short_date}<span class="s5d-wd">{wd_txt}</span>{latest_tag}</div>
                 <div class="s5d-bar-stage">
                     <div class="s5d-mid-line"></div>
                     <div class="s5d-bar" style="height:{bar_h:.1f}%;background:{color};"></div>
@@ -465,6 +588,20 @@ def _render_recent_5d_html(items: list) -> str:
                 <div class="s5d-subs">全{_f(it.get('global'))} · 趨{_f(it.get('trend'))} · 籌{_f(it.get('chips'))}</div>
             </div>"""
 
+    gap_tags = _summarize_gap_holidays([it["date"] for it in items])
+    if gap_tags:
+        tag_pills = "".join(
+            f"<span class='s5d-h-pill {'is-holiday' if t['kind'] == 'holiday' else 'is-weekend'}'>{t['text']}</span>"
+            for t in gap_tags
+        )
+        holiday_bar_html = f"""
+            <div class="s5d-holiday-bar">
+                <span class="s5d-h-label">🗓️ 期間休市日：</span>
+                <div class="s5d-h-pills">{tag_pills}</div>
+            </div>"""
+    else:
+        holiday_bar_html = ""
+
     return f"""
         <div class="sentiment-5d-card">
             <div class="s5d-header">
@@ -474,15 +611,25 @@ def _render_recent_5d_html(items: list) -> str:
             <div class="s5d-grid">
                 {day_cards}
             </div>
+            {holiday_bar_html}
         </div>"""
 
 
 def render_sentiment_section(sentiment: dict, backtest: dict = None) -> str:
-    """將市場情緒儀表盤、過去 5 日情緒、均線警示、大盤 MA 狀態表與台股籌碼轉為 HTML。"""
+    """將市場情緒儀表盤、過去 5 日情緒、休市提示、均線警示、大盤 MA 狀態表與台股籌碼轉為 HTML。"""
     if not sentiment:
         return ""
 
     recent_5d_html = _render_recent_5d_html(_build_recent_5d_sentiment(sentiment, backtest))
+    closed_info = _detect_today_market_closed(sentiment)
+    if closed_info:
+        latest_txt = f"｜目前顯示最近交易日 <strong>{closed_info['latest_trade_date']}</strong> 收盤數據" if closed_info.get("latest_trade_date") else ""
+        market_closed_banner = f"""
+        <div class="market-closed-banner">
+            <span>🛑 <strong>今日台股休市</strong>（{closed_info['reason']}）{latest_txt}</span>
+        </div>"""
+    else:
+        market_closed_banner = ""
 
     ov = sentiment.get("overall", {})
     sub = sentiment.get("sub_scores", {})
@@ -800,6 +947,7 @@ def render_sentiment_section(sentiment: dict, backtest: dict = None) -> str:
         </div>"""
 
     return f"""
+        {market_closed_banner}
         <div class="section-header">
             <span class="section-title">🧭 市場情緒與大盤均線趨勢分析</span>
         </div>
@@ -2497,7 +2645,21 @@ def render_capital_flow_tab(flow: dict) -> str:
 
 
 CAPITAL_FLOW_CSS = """
-        /* ── 過去 5 日情緒走勢卡片 ── */
+        /* ── 休市提示與過去 5 日情緒走勢卡片 ── */
+        .market-closed-banner {
+            background: rgba(245, 158, 11, 0.12);
+            border: 1px solid rgba(245, 158, 11, 0.4);
+            border-left: 4px solid #f59e0b;
+            border-radius: 10px;
+            padding: 0.72rem 1rem;
+            margin-bottom: 1.1rem;
+            font-size: 0.86rem;
+            color: #fde68a;
+            display: flex;
+            align-items: center;
+            gap: 0.5rem;
+        }
+        .market-closed-banner strong { color: #fef3c7; }
         .sentiment-5d-card {
             background: #161b22;
             border: 1px solid #30363d;
@@ -2534,14 +2696,18 @@ CAPITAL_FLOW_CSS = """
             border-color: rgba(96, 165, 250, 0.55);
             background: rgba(96, 165, 250, 0.06);
         }
+        .s5d-col.after-holiday {
+            border-left: 2px dashed rgba(245, 158, 11, 0.6);
+        }
         .s5d-date {
             font-size: 0.78rem;
             font-weight: 600;
             color: #c9d1d9;
             display: inline-flex;
             align-items: center;
-            gap: 0.3rem;
+            gap: 0.22rem;
         }
+        .s5d-wd { color: #8b949e; font-weight: 400; font-size: 0.72rem; }
         .s5d-latest-tag {
             font-size: 0.64rem;
             padding: 1px 5px;
@@ -2579,6 +2745,35 @@ CAPITAL_FLOW_CSS = """
         .s5d-lvl-full { font-size: 0.74rem; color: #c9d1d9; }
         .s5d-lvl-short { display: none; font-size: 0.68rem; color: #c9d1d9; }
         .s5d-subs { font-size: 0.68rem; color: #8b949e; margin-top: 2px; }
+        .s5d-holiday-bar {
+            margin-top: 0.85rem;
+            padding-top: 0.7rem;
+            border-top: 1px solid #21262d;
+            display: flex;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 0.4rem 0.55rem;
+            font-size: 0.76rem;
+        }
+        .s5d-h-label { color: #8b949e; font-weight: 600; white-space: nowrap; }
+        .s5d-h-pills { display: flex; flex-wrap: wrap; gap: 0.4rem; }
+        .s5d-h-pill {
+            display: inline-block;
+            padding: 2px 8px;
+            border-radius: 999px;
+            font-size: 0.73rem;
+            font-weight: 600;
+        }
+        .s5d-h-pill.is-holiday {
+            background: rgba(245, 158, 11, 0.15);
+            color: #fbbf24;
+            border: 1px solid rgba(245, 158, 11, 0.38);
+        }
+        .s5d-h-pill.is-weekend {
+            background: rgba(139, 148, 158, 0.12);
+            color: #8b949e;
+            border: 1px solid #30363d;
+        }
 
         /* ── 資金流向分頁樣式 ── */
         .cf-hero {
@@ -2718,12 +2913,14 @@ CAPITAL_FLOW_CSS = """
             .cf-tug-ends { font-size: 0.72rem; }
             .cf-chart-legend { padding: 0.45rem 0.75rem; font-size: 0.72rem; gap: 0.3rem 0.65rem; }
 
+            .market-closed-banner { padding: 0.6rem 0.8rem; font-size: 0.78rem; margin-bottom: 0.85rem; }
             .sentiment-5d-card { padding: 0.9rem 0.75rem; margin-bottom: 0.9rem; }
             .s5d-header { margin-bottom: 0.65rem; }
             .s5d-title { font-size: 0.86rem; }
             .s5d-grid { gap: 0.35rem; }
             .s5d-col { padding: 0.5rem 0.2rem; border-radius: 8px; gap: 0.16rem; }
             .s5d-date { font-size: 0.7rem; }
+            .s5d-wd { display: none; }
             .s5d-latest-tag { display: none; }
             .s5d-bar-stage { width: 18px; height: 48px; margin: 0.15rem 0; }
             .s5d-score { font-size: 0.96rem; }
@@ -2731,6 +2928,8 @@ CAPITAL_FLOW_CSS = """
             .s5d-lvl-full { display: none; }
             .s5d-lvl-short { display: block; }
             .s5d-subs { display: none; }
+            .s5d-holiday-bar { margin-top: 0.65rem; padding-top: 0.55rem; font-size: 0.72rem; }
+            .s5d-h-pill { font-size: 0.68rem; padding: 2px 7px; }
         }
 """
 
