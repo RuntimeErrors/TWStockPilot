@@ -1047,7 +1047,10 @@ def render_sentiment_section(sentiment: dict, backtest: dict = None) -> str:
                         {f"<span class='mr-sub-chip'>{dist_txt}</span>" if dist_txt else ""}
                     </div>
                 </div>
-                <span class="trend-badge {mr_badge_cls}" style="font-size:0.84rem;padding:4px 11px;">{mradar.get('label', '')}</span>
+                <div style="display:flex;align-items:center;gap:0.45rem;flex-wrap:wrap;">
+                    <span class="trend-badge {mr_badge_cls}" style="font-size:0.84rem;padding:4px 11px;">{mradar.get('label', '')}</span>
+                    <button type="button" class="gauge-bt-link" onclick="switchPortalTab('radar')">⚡ 兩年斷頭回測 →</button>
+                </div>
             </div>
             <div class="mr-bar-wrap">
                 <div class="mr-bar">
@@ -1835,8 +1838,9 @@ ACCURACY_TAB_CSS = """
             cursor: pointer;
         }
 
+        .bt-verdict-grid-2 { grid-template-columns: repeat(2, 1fr); }
         @media (max-width: 960px) {
-            .bt-verdict-grid, .bt-strat-grid { grid-template-columns: 1fr; }
+            .bt-verdict-grid, .bt-verdict-grid-2, .bt-strat-grid { grid-template-columns: 1fr; }
         }
         @media (max-width: 768px) {
             .desktop-only { display: none !important; }
@@ -1850,14 +1854,17 @@ ACCURACY_TAB_CSS = """
             .updated { margin-top: 0.65rem; padding: 0.28rem 0.85rem; font-size: 0.76rem; }
             .refresh-btn, .analyze-btn { margin-top: 0.55rem; margin-left: 0.25rem; padding: 0.35rem 0.85rem; font-size: 0.78rem; }
 
-            .portal-nav-inner { padding: 0 0.4rem; gap: 0; }
+            .portal-nav-inner { padding: 0 0.25rem; gap: 0; scrollbar-width: none; }
+            .portal-nav-inner::-webkit-scrollbar { display: none; }
             .portal-tab-btn {
                 flex: 1;
                 justify-content: center;
-                padding: 0.78rem 0.45rem;
-                font-size: 0.86rem;
-                min-height: 46px;
+                padding: 0.72rem 0.25rem;
+                font-size: 0.78rem;
+                gap: 0.25rem;
+                min-height: 44px;
             }
+            .tab-pill { display: none; }
             main { padding: 1.05rem 0.75rem 2rem; }
             .section-header { margin: 1.4rem 0 0.85rem; padding-bottom: 0.55rem; }
             .section-title { font-size: 0.96rem; }
@@ -1981,6 +1988,12 @@ ACCURACY_TAB_SCRIPT = r"""
                 initCapitalFlowTab();
             } else {
                 setTimeout(resizeFlowChart, 40);
+            }
+        } else if (tabName === 'radar') {
+            if (!_rdState.rendered) {
+                initRadarBacktestTab();
+            } else {
+                setTimeout(resizeRadarCharts, 40);
             }
         }
     }
@@ -2743,7 +2756,593 @@ ACCURACY_TAB_SCRIPT = r"""
             switchPortalTab('accuracy');
         } else if (window.location.hash === '#flow') {
             switchPortalTab('flow');
+        } else if (window.location.hash === '#radar') {
+            switchPortalTab('radar');
         }
+    });
+"""
+
+
+def render_radar_backtest_tab(backtest: dict) -> str:
+    """渲染第四分頁『⚡ 雷達回測』：融資斷頭雷達兩年實測 ＋ 五大指數線圖破底／破底翻實測。"""
+    rb = (backtest or {}).get("radar_backtest") or {}
+    if not rb or (not rb.get("margin_radar") and not rb.get("structure_radar")):
+        return """
+        <div class="bt-empty">
+            <div style="font-size:2.2rem;margin-bottom:0.6rem;">⚡</div>
+            <div style="font-size:1.05rem;font-weight:700;color:#f0f6fc;margin-bottom:0.4rem;">暫無雷達歷史回測資料</div>
+            <div style="color:#8b949e;font-size:0.88rem;">請執行 <code>python sentiment_backtest.py</code> 或 <code>python market_sentiment.py</code> 後重新產生儀表板。</div>
+        </div>
+        """
+
+    return """
+        <div id="rd-root">
+            <!-- Part 1: 融資斷頭雷達兩年實測 -->
+            <div class="bt-toolbar">
+                <div class="bt-toolbar-left">
+                    <div class="bt-title">⚡ 台股融資斷頭雷達・兩年歷史實測</div>
+                    <div class="bt-subtitle" id="rd-margin-meta">載入融資斷頭回測數據中...</div>
+                </div>
+                <div class="bt-toolbar-controls">
+                    <div class="bt-seg-group" id="rd-horizon-switch" aria-label="觀察期切換">
+                        <button type="button" class="bt-seg-btn" data-h="5">5日</button>
+                        <button type="button" class="bt-seg-btn" data-h="10">10日</button>
+                        <button type="button" class="bt-seg-btn active" data-h="20">20日</button>
+                        <button type="button" class="bt-seg-btn" data-h="60">60日</button>
+                    </div>
+                </div>
+            </div>
+
+            <!-- 融資斷頭三張核心驗證卡（大斷頭 <140% vs 斷頭區 <145% vs 初跌警戒 145~155%） -->
+            <div class="bt-verdict-grid" id="rd-margin-cards"></div>
+
+            <!-- 雙圖聯動：加權指數 vs 自算估計大盤融資維持率 -->
+            <div class="section-header" style="justify-content:space-between;flex-wrap:wrap;gap:0.6rem;">
+                <span class="section-title">📈 近兩年台股加權 vs 估計融資維持率（自動標記斷頭日）</span>
+                <span style="font-size:0.78rem;color:#8b949e;">紅箭頭＝全面大斷頭（&lt;140%）｜橘箭頭＝斷頭清洗（&lt;145%）</span>
+            </div>
+            <div class="bt-chart-card">
+                <div class="bt-chart-hud" id="rd-chart-hud">移至圖表上可檢視每日加權點位、估計融資維持率、3日融資增減與後續 5／20／60 日實際漲幅</div>
+                <div class="bt-chart-label">台股加權指數 (^TWII) 走勢（疊加歷次大斷頭／斷頭清洗觸發點）</div>
+                <div id="rd-price-chart" class="bt-chart-box" style="height:250px;"></div>
+                <div class="bt-chart-label" style="border-top:1px solid #21262d;">自算大盤估計融資維持率（%｜紅虛線 140% 大斷頭 / 橘虛線 145% 斷頭帶 / 黃點線 155% 追繳警戒）</div>
+                <div id="rd-maint-chart" class="bt-chart-box" style="height:200px;"></div>
+            </div>
+
+            <!-- 五段維持率勝率表（桌機表格＋手機卡片） -->
+            <div class="section-header">
+                <span class="section-title">📊 各估計融資維持率區間・未來漲跌幅與反彈勝率</span>
+            </div>
+            <div class="ma-table-wrap desktop-only">
+                <table class="ma-table bt-table" id="rd-bucket-table"></table>
+            </div>
+            <div class="bt-mobile-cards mobile-only" id="rd-bucket-cards"></div>
+
+            <!-- 歷次獨立融資斷頭／初跌減肥事件表 -->
+            <div class="section-header" style="justify-content:space-between;flex-wrap:wrap;gap:0.6rem;">
+                <span class="section-title">🗓️ 歷次獨立融資斷頭 vs 初跌減肥事件實測（避開接刀驗證）</span>
+                <div class="bt-seg-group" id="rd-ev-filter">
+                    <button type="button" class="bt-seg-btn active" data-ev="all">全部事件</button>
+                    <button type="button" class="bt-seg-btn" data-ev="flush">🔴 真斷頭清洗</button>
+                    <button type="button" class="bt-seg-btn" data-ev="early">🟡 初跌融資減肥</button>
+                </div>
+            </div>
+            <div class="ma-table-wrap desktop-only">
+                <table class="ma-table bt-table" id="rd-event-table"></table>
+            </div>
+            <div class="bt-mobile-cards mobile-only" id="rd-event-cards"></div>
+
+            <!-- Part 2: 五大指數線圖破底 vs 破底翻兩年實測 -->
+            <div class="section-header" style="justify-content:space-between;flex-wrap:wrap;gap:0.6rem;margin-top:2.2rem;">
+                <span class="section-title">📉 線圖「確認破底」vs「破底翻（假破底）」兩年實測</span>
+                <div class="bt-seg-group" id="rd-struct-switch" style="flex-wrap:wrap;"></div>
+            </div>
+            <div class="bt-verdict-grid bt-verdict-grid-2" id="rd-struct-cards"></div>
+            <div class="ma-table-wrap desktop-only">
+                <table class="ma-table bt-table" id="rd-struct-table"></table>
+            </div>
+            <div class="bt-mobile-cards mobile-only" id="rd-struct-mobile-cards"></div>
+
+            <div class="bt-method-box">
+                <strong>📘 雷達回測說明</strong><br>
+                • <strong>自算估計融資維持率</strong>：以 FinMind 每日全市場融資買進／賣出／現金償還與加權收盤價進行成本加權追蹤（初始 6 成融資＝166.67%），完全免費且無未來資料洩漏。<br>
+                • <strong>實戰判讀重點</strong>：當融資單日大減但維持率仍在 150% 以上時（🟡 初跌融資大減），常屬初跌段洗盤而非底部；須搭配維持率殺破 <strong>145%／140%</strong> 與融資急殺清洗，短中線反彈勝率才顯著躍升。<br>
+                • <strong>破底 vs 破底翻回測</strong>：以跌破前 20 日波段低點 &gt; 0.5% 定義確認破底（冷卻 8 交易日）；跌破後 1～5 日內強勢站回或當日下影線收腳站回定義破底翻。
+            </div>
+        </div>
+    """
+
+
+RADAR_TAB_SCRIPT = r"""
+    // ── 雷達回測分頁互動邏輯（融資斷頭雷達 ＋ 破底／破底翻雷達）──
+    let _rdState = { horizon: '20', evFilter: 'all', structSym: '^TWII', rendered: false };
+    let _rdPriceChart = null;
+    let _rdMaintChart = null;
+    let _rdResizeObs = null;
+
+    function initRadarBacktestTab() {
+        const root = window.__SENTIMENT_BACKTEST__;
+        const rb = root && root.radar_backtest;
+        if (!rb) return;
+        _rdState.rendered = true;
+
+        // 觀察期切換
+        document.querySelectorAll('#rd-horizon-switch .bt-seg-btn').forEach(btn => {
+            btn.onclick = () => {
+                _rdState.horizon = btn.dataset.h;
+                document.querySelectorAll('#rd-horizon-switch .bt-seg-btn').forEach(x => x.classList.toggle('active', x.dataset.h === _rdState.horizon));
+                if (rb.margin_radar) {
+                    renderRadarMarginCards(rb.margin_radar, _rdState.horizon);
+                    renderRadarBuckets(rb.margin_radar, _rdState.horizon);
+                }
+            };
+        });
+
+        // 斷頭事件篩選
+        document.querySelectorAll('#rd-ev-filter .bt-seg-btn').forEach(btn => {
+            btn.onclick = () => {
+                _rdState.evFilter = btn.dataset.ev;
+                document.querySelectorAll('#rd-ev-filter .bt-seg-btn').forEach(x => x.classList.toggle('active', x.dataset.ev === _rdState.evFilter));
+                if (rb.margin_radar) renderRadarMarginEvents(rb.margin_radar);
+            };
+        });
+
+        // 破底雷達指數切換鈕
+        const srMap = rb.structure_radar || {};
+        const syms = Object.keys(srMap);
+        if (syms.length) {
+            _rdState.structSym = srMap['^TWII'] ? '^TWII' : syms[0];
+            const sw = document.getElementById('rd-struct-switch');
+            if (sw) {
+                sw.innerHTML = syms.map(s => `<button type="button" class="bt-seg-btn${s === _rdState.structSym ? ' active' : ''}" data-sym="${s}">${srMap[s].name}</button>`).join('');
+                sw.querySelectorAll('.bt-seg-btn').forEach(btn => {
+                    btn.onclick = () => {
+                        _rdState.structSym = btn.dataset.sym;
+                        sw.querySelectorAll('.bt-seg-btn').forEach(x => x.classList.toggle('active', x.dataset.sym === _rdState.structSym));
+                        renderRadarStructure(srMap[_rdState.structSym]);
+                    };
+                });
+            }
+            renderRadarStructure(srMap[_rdState.structSym]);
+        }
+
+        if (rb.margin_radar) {
+            const mr = rb.margin_radar;
+            const metaEl = document.getElementById('rd-margin-meta');
+            if (metaEl) {
+                metaEl.innerHTML = `回測區間：<strong>${mr.start_date} ~ ${mr.end_date}</strong>（共 <strong>${mr.trading_days}</strong> 交易日）｜期間最低估計維持率：<strong style="color:#f85149;">${mr.min_est_maint}%</strong>｜最新水位：<strong>${mr.latest_est_maint}%</strong>`;
+            }
+            renderRadarMarginCards(mr, _rdState.horizon);
+            renderRadarBuckets(mr, _rdState.horizon);
+            renderRadarMarginEvents(mr);
+            setTimeout(() => renderRadarCharts(mr), 30);
+        }
+    }
+
+    function renderRadarMarginCards(mr, h) {
+        const grid = document.getElementById('rd-margin-cards');
+        if (!grid) return;
+        const sc = mr.summary_cards || {};
+        const baseH = (mr.baseline && mr.baseline.horizons[h]) || {};
+
+        const makeCard = (cls, title, badgeTxt, badgeCls, grp, note) => {
+            const gH = (grp && grp.horizons && grp.horizons[h]) || {};
+            const up = gH.up_rate ?? 0;
+            const dn = gH.down_rate ?? 0;
+            const strip = ['5', '10', '20', '60'].map(k => {
+                const sk = (grp && grp.horizons && grp.horizons[k]) || {};
+                return `<div class="bt-hs-item${k === h ? ' active' : ''}">
+                    <div class="bt-hs-h">+${k}日</div>
+                    <div class="bt-hs-v" style="color:${_retColor(sk.avg)}">${_fmtPct(sk.avg)}</div>
+                    <div class="bt-hs-h">勝 ${_fmtRate(sk.up_rate)}</div>
+                </div>`;
+            }).join('');
+            return `<div class="bt-verdict-card ${cls}">
+                <div class="bt-vc-head">
+                    <div class="bt-vc-q">${title}</div>
+                    <span class="bt-vc-badge ${badgeCls}">${badgeTxt}</span>
+                </div>
+                <div class="bt-vc-kpi-row">
+                    <div class="bt-kpi">
+                        <div class="bt-kpi-label">未來 ${h} 日上漲勝率</div>
+                        <div class="bt-kpi-val" style="color:${up >= 65 ? '#3fb950' : '#e6edf3'}">${_fmtRate(gH.up_rate)}</div>
+                        <div class="bt-kpi-sub">出現 ${grp ? grp.days : 0} 天（有效 ${gH.n ?? 0} 筆）</div>
+                    </div>
+                    <div class="bt-kpi">
+                        <div class="bt-kpi-label">未來 ${h} 日平均報酬</div>
+                        <div class="bt-kpi-val" style="color:${_retColor(gH.avg)}">${_fmtPct(gH.avg)}</div>
+                        <div class="bt-kpi-sub">全期基準 ${_fmtPct(baseH.avg)}</div>
+                    </div>
+                </div>
+                <div>
+                    <div class="bt-split-bar">
+                        <div class="bt-split-up" style="width:${up}%"></div>
+                        <div class="bt-split-down" style="width:${dn}%"></div>
+                    </div>
+                    <div class="bt-split-legend">
+                        <span style="color:#3fb950;">📈 上漲 ${_fmtRate(gH.up_rate)}</span>
+                        <span style="color:#f85149;">📉 下跌 ${_fmtRate(gH.down_rate)}</span>
+                    </div>
+                </div>
+                <div class="bt-vc-detail">${note}</div>
+                <div class="bt-horizon-strip">${strip}</div>
+            </div>`;
+        };
+
+        grid.innerHTML =
+            makeCard('card-fear', '🔴 全面大斷頭（估計維持率 < 140%）', '歷史極端反彈區', 'bt-badge-mom', sc.lt140,
+                '融資多殺多全面停損出清的極端水位，歷史上幾乎都是波段重要低點，反彈爆發力最強。') +
+            makeCard('card-opt', '🟠 斷頭清洗帶（估計維持率 < 145%）', '高勝率抄底區', 'bt-badge-mom', sc.lt145,
+                '追繳斷頭密集觸發區間，短線 5 日與波段 20～60 日平均報酬均大幅領先全期均值。') +
+            makeCard('card-overall', '🟡 警戒／初跌區（145% ~ 155%）', '留意接刀風險', 'bt-badge-mix', sc.warn_145_155,
+                '剛開始出現追繳或初跌減肥，雖有短彈機會，但若賣壓未清仍可能續殺至 145% 以下，宜分批勿重壓。');
+    }
+
+    function renderRadarBuckets(mr, h) {
+        const tbl = document.getElementById('rd-bucket-table');
+        const mCards = document.getElementById('rd-bucket-cards');
+        const rows = [...(mr.buckets || []), {
+            label: '📌 全期基準', range: '全部交易日', color: '#60a5fa',
+            days: mr.baseline.days, pct_days: 100.0, horizons: mr.baseline.horizons, isBase: true
+        }];
+
+        const cellH = (sh) => {
+            if (!sh || !sh.n) return `<td class="num-cell muted">—</td>`;
+            return `<td class="num-cell"><strong style="color:${_retColor(sh.avg)}">${_fmtPct(sh.avg)}</strong><div class="bias-sub">勝 ${_fmtRate(sh.up_rate)} (${sh.n}筆)</div></td>`;
+        };
+        if (tbl) {
+            tbl.innerHTML = `
+                <thead>
+                    <tr>
+                        <th>維持率等級</th>
+                        <th class="num-cell">區間</th>
+                        <th class="num-cell">天數 (佔比)</th>
+                        <th class="num-cell">未來 5 日</th>
+                        <th class="num-cell">未來 10 日</th>
+                        <th class="num-cell">未來 20 日</th>
+                        <th class="num-cell">未來 60 日</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    ${rows.map(r => `<tr class="${r.isBase ? 'base-row' : ''}">
+                        <td><strong style="color:${r.color};">${r.label}</strong></td>
+                        <td class="num-cell muted">${r.range}</td>
+                        <td class="num-cell">${r.days} 天 <span class="muted">(${r.pct_days}%)</span></td>
+                        ${cellH(r.horizons['5'])}
+                        ${cellH(r.horizons['10'])}
+                        ${cellH(r.horizons['20'])}
+                        ${cellH(r.horizons['60'])}
+                    </tr>`).join('')}
+                </tbody>
+            `;
+        }
+        if (mCards) {
+            mCards.innerHTML = rows.map(r => {
+                const cells = ['5', '10', '20', '60'].map(k => {
+                    const sh = r.horizons[k] || {};
+                    return `<div class="bt-m-cell${k === h ? ' active' : ''}">
+                        <span>+${k}日</span>
+                        <strong style="color:${_retColor(sh.avg)}">${_fmtPct(sh.avg)}</strong>
+                        <small>勝 ${_fmtRate(sh.up_rate)}</small>
+                    </div>`;
+                }).join('');
+                return `<div class="bt-m-card${r.isBase ? ' base-card' : ''}">
+                    <div class="bt-m-head">
+                        <div class="bt-m-title" style="color:${r.color};">${r.label}</div>
+                        <div class="bt-m-sub">${r.range} · ${r.days}天 (${r.pct_days}%)</div>
+                    </div>
+                    <div class="bt-m-grid4">${cells}</div>
+                </div>`;
+            }).join('');
+        }
+    }
+
+    function renderRadarMarginEvents(mr) {
+        const tbl = document.getElementById('rd-event-table');
+        const mCards = document.getElementById('rd-event-cards');
+        const list = (mr.events || []).filter(e => _rdState.evFilter === 'all' || e.group === _rdState.evFilter);
+        if (!list.length) {
+            if (tbl) tbl.innerHTML = `<tbody><tr><td style="text-align:center;padding:2rem;color:#8b949e;">此篩選條件下無觸發事件</td></tr></tbody>`;
+            if (mCards) mCards.innerHTML = `<div class="bt-m-card" style="text-align:center;color:#8b949e;">此篩選條件下無觸發事件</div>`;
+            return;
+        }
+        const badgeFor = (t, lbl) => {
+            const cls = t === 'extreme_flush' ? 'badge-bear' : (t === 'flush_active' ? 'badge-bear' : 'badge-neutral');
+            return `<span class="trend-badge ${cls}">${lbl}</span>`;
+        };
+        if (tbl) {
+            tbl.innerHTML = `
+                <thead>
+                    <tr>
+                        <th>觸發日期</th>
+                        <th>雷達等級</th>
+                        <th class="num-cell">估計維持率</th>
+                        <th class="num-cell">單日融資</th>
+                        <th class="num-cell">3日融資</th>
+                        <th class="num-cell">清洗比</th>
+                        <th class="num-cell">+5日</th>
+                        <th class="num-cell">+10日</th>
+                        <th class="num-cell">+20日</th>
+                        <th class="num-cell">+60日</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    ${list.map(e => `<tr>
+                        <td><strong>${e.date}</strong><div class="sym-sub">收 ${Number(e.close).toLocaleString('en-US', { maximumFractionDigits: 0 })}</div></td>
+                        <td>${badgeFor(e.type, e.label)}</td>
+                        <td class="num-cell" style="color:${e.est_maint < 145 ? '#f85149' : '#eab308'};font-weight:700;">${e.est_maint}%</td>
+                        <td class="num-cell" style="color:${_retColor(e.chg_1d_pct)}">${_fmtPct(e.chg_1d_pct)}<div class="bias-sub">${e.chg_1d_b !== null ? (e.chg_1d_b > 0 ? '+' : '') + e.chg_1d_b + '億' : ''}</div></td>
+                        <td class="num-cell" style="color:${_retColor(e.chg_3d_pct)};font-weight:600;">${_fmtPct(e.chg_3d_pct)}</td>
+                        <td class="num-cell">${e.flush_ratio_3d !== null ? e.flush_ratio_3d.toFixed(2) + 'x' : '—'}</td>
+                        <td class="num-cell" style="color:${_retColor(e.fwd_5)};font-weight:700;">${_fmtPct(e.fwd_5)}</td>
+                        <td class="num-cell" style="color:${_retColor(e.fwd_10)};font-weight:600;">${_fmtPct(e.fwd_10)}</td>
+                        <td class="num-cell" style="color:${_retColor(e.fwd_20)};font-weight:700;">${_fmtPct(e.fwd_20)}</td>
+                        <td class="num-cell" style="color:${_retColor(e.fwd_60)};font-weight:700;">${_fmtPct(e.fwd_60)}</td>
+                    </tr>`).join('')}
+                </tbody>
+            `;
+        }
+        if (mCards) {
+            mCards.innerHTML = list.map(e => `<div class="bt-m-card">
+                <div class="bt-m-head">
+                    <div style="display:flex;align-items:center;gap:0.4rem;flex-wrap:wrap;">
+                        <strong style="font-size:0.88rem;color:#f0f6fc;">${e.date}</strong>
+                        ${badgeFor(e.type, e.label)}
+                    </div>
+                    <strong style="color:${e.est_maint < 145 ? '#f85149' : '#eab308'};font-size:0.92rem;">維持率 ${e.est_maint}%</strong>
+                </div>
+                <div class="bt-m-sub">單日融資 ${_fmtPct(e.chg_1d_pct)} (${e.chg_1d_b > 0 ? '+' : ''}${e.chg_1d_b}億) · 3日 ${_fmtPct(e.chg_3d_pct)}${e.flush_ratio_3d !== null ? ' · 清洗比 ' + e.flush_ratio_3d.toFixed(2) + 'x' : ''}</div>
+                <div class="bt-m-grid4">
+                    <div class="bt-m-cell"><span>+5日</span><strong style="color:${_retColor(e.fwd_5)}">${_fmtPct(e.fwd_5)}</strong></div>
+                    <div class="bt-m-cell"><span>+10日</span><strong style="color:${_retColor(e.fwd_10)}">${_fmtPct(e.fwd_10)}</strong></div>
+                    <div class="bt-m-cell"><span>+20日</span><strong style="color:${_retColor(e.fwd_20)}">${_fmtPct(e.fwd_20)}</strong></div>
+                    <div class="bt-m-cell"><span>+60日</span><strong style="color:${_retColor(e.fwd_60)}">${_fmtPct(e.fwd_60)}</strong></div>
+                </div>
+            </div>`).join('');
+        }
+    }
+
+    function renderRadarStructure(st) {
+        const cards = document.getElementById('rd-struct-cards');
+        const tbl = document.getElementById('rd-struct-table');
+        const mCards = document.getElementById('rd-struct-mobile-cards');
+        if (!st) return;
+
+        const bd = st.breakdown || { count: 0, horizons: {} };
+        const sp = st.spring || { count: 0, horizons: {} };
+
+        const makeBox = (cls, title, cnt, grp, isBear) => {
+            const h20 = (grp.horizons && grp.horizons['20']) || {};
+            const h5 = (grp.horizons && grp.horizons['5']) || {};
+            const strip = ['5', '10', '20'].map(k => {
+                const sk = (grp.horizons && grp.horizons[k]) || {};
+                const rate = isBear ? sk.down_rate : sk.up_rate;
+                return `<div class="bt-hs-item">
+                    <div class="bt-hs-h">+${k}日</div>
+                    <div class="bt-hs-v" style="color:${_retColor(sk.avg)}">${_fmtPct(sk.avg)}</div>
+                    <div class="bt-hs-h">${isBear ? '續跌' : '上漲'} ${_fmtRate(rate)}</div>
+                </div>`;
+            }).join('');
+            return `<div class="bt-verdict-card ${cls}">
+                <div class="bt-vc-head">
+                    <div class="bt-vc-q">${st.name}｜${title}</div>
+                    <span class="bt-vc-badge ${isBear ? 'bt-badge-con' : 'bt-badge-mom'}">近兩年 ${cnt} 次</span>
+                </div>
+                <div class="bt-vc-kpi-row">
+                    <div class="bt-kpi">
+                        <div class="bt-kpi-label">+5日平均（${isBear ? '續跌率' : '上漲率'}）</div>
+                        <div class="bt-kpi-val" style="color:${_retColor(h5.avg)}">${_fmtPct(h5.avg)}</div>
+                        <div class="bt-kpi-sub">${isBear ? '續跌' : '上漲'} ${_fmtRate(isBear ? h5.down_rate : h5.up_rate)}</div>
+                    </div>
+                    <div class="bt-kpi">
+                        <div class="bt-kpi-label">+20日平均（${isBear ? '續跌率' : '上漲率'}）</div>
+                        <div class="bt-kpi-val" style="color:${_retColor(h20.avg)}">${_fmtPct(h20.avg)}</div>
+                        <div class="bt-kpi-sub">${isBear ? '續跌' : '上漲'} ${_fmtRate(isBear ? h20.down_rate : h20.up_rate)}</div>
+                    </div>
+                </div>
+                <div class="bt-horizon-strip" style="grid-template-columns:repeat(3,1fr);">${strip}</div>
+            </div>`;
+        };
+
+        if (cards) {
+            cards.innerHTML =
+                makeBox('card-fear', '🔻 確認破底（跌破20日前低 >0.5%）', bd.count, bd, true) +
+                makeBox('card-opt', '⚡ 破底翻（假破底站回前低）', sp.count, sp, false);
+        }
+
+        const evs = st.events || [];
+        if (tbl) {
+            tbl.innerHTML = `
+                <thead>
+                    <tr>
+                        <th>觸發日期</th>
+                        <th>線圖訊號</th>
+                        <th class="num-cell">當日收盤</th>
+                        <th class="num-cell">前20日低點</th>
+                        <th class="num-cell">+5日</th>
+                        <th class="num-cell">+10日</th>
+                        <th class="num-cell">+20日</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    ${evs.map(e => `<tr>
+                        <td><strong>${e.date}</strong></td>
+                        <td><span class="sig-chip ${e.type === 'breakdown' ? 'sig-bear' : 'sig-bull'}">${e.label}</span></td>
+                        <td class="num-cell">${Number(e.close).toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 })}</td>
+                        <td class="num-cell muted">${Number(e.ref_low).toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 })}</td>
+                        <td class="num-cell" style="color:${_retColor(e.fwd_5)};font-weight:600;">${_fmtPct(e.fwd_5)}</td>
+                        <td class="num-cell" style="color:${_retColor(e.fwd_10)};font-weight:600;">${_fmtPct(e.fwd_10)}</td>
+                        <td class="num-cell" style="color:${_retColor(e.fwd_20)};font-weight:700;">${_fmtPct(e.fwd_20)}</td>
+                    </tr>`).join('')}
+                </tbody>
+            `;
+        }
+        if (mCards) {
+            mCards.innerHTML = evs.slice(0, 10).map(e => `<div class="bt-m-card">
+                <div class="bt-m-head">
+                    <div style="display:flex;align-items:center;gap:0.4rem;">
+                        <strong style="font-size:0.86rem;">${e.date}</strong>
+                        <span class="sig-chip ${e.type === 'breakdown' ? 'sig-bear' : 'sig-bull'}">${e.label}</span>
+                    </div>
+                    <span class="bt-m-sub">收 ${Number(e.close).toLocaleString('en-US', { maximumFractionDigits: 0 })} / 低 ${Number(e.ref_low).toLocaleString('en-US', { maximumFractionDigits: 0 })}</span>
+                </div>
+                <div class="bt-m-grid4" style="grid-template-columns:repeat(3,1fr);">
+                    <div class="bt-m-cell"><span>+5日</span><strong style="color:${_retColor(e.fwd_5)}">${_fmtPct(e.fwd_5)}</strong></div>
+                    <div class="bt-m-cell"><span>+10日</span><strong style="color:${_retColor(e.fwd_10)}">${_fmtPct(e.fwd_10)}</strong></div>
+                    <div class="bt-m-cell"><span>+20日</span><strong style="color:${_retColor(e.fwd_20)}">${_fmtPct(e.fwd_20)}</strong></div>
+                </div>
+            </div>`).join('');
+        }
+    }
+
+    function destroyRadarCharts() {
+        if (_rdResizeObs) { _rdResizeObs.disconnect(); _rdResizeObs = null; }
+        if (_rdPriceChart) { _rdPriceChart.remove(); _rdPriceChart = null; }
+        if (_rdMaintChart) { _rdMaintChart.remove(); _rdMaintChart = null; }
+    }
+
+    function resizeRadarCharts() {
+        const pBox = document.getElementById('rd-price-chart');
+        const mBox = document.getElementById('rd-maint-chart');
+        const isMobile = window.innerWidth <= 768;
+        const pH = isMobile ? 205 : 250;
+        const mH = isMobile ? 165 : 200;
+        if (_rdPriceChart && pBox && pBox.clientWidth > 0) {
+            pBox.style.height = pH + 'px';
+            _rdPriceChart.applyOptions({ width: pBox.clientWidth, height: pH });
+        }
+        if (_rdMaintChart && mBox && mBox.clientWidth > 0) {
+            mBox.style.height = mH + 'px';
+            _rdMaintChart.applyOptions({ width: mBox.clientWidth, height: mH });
+        }
+    }
+
+    function renderRadarCharts(mr) {
+        destroyRadarCharts();
+        const pBox = document.getElementById('rd-price-chart');
+        const mBox = document.getElementById('rd-maint-chart');
+        const hud = document.getElementById('rd-chart-hud');
+        const seriesData = mr.daily_series || [];
+        if (!pBox || !mBox || !seriesData.length || typeof LightweightCharts === 'undefined') return;
+
+        const byDate = {};
+        seriesData.forEach(d => { byDate[d.date] = d; });
+
+        const isMobile = window.innerWidth <= 768;
+        const pH = isMobile ? 205 : 250;
+        const mH = isMobile ? 165 : 200;
+        pBox.style.height = pH + 'px';
+        mBox.style.height = mH + 'px';
+        const width = pBox.clientWidth || pBox.parentElement.clientWidth || 340;
+
+        const common = {
+            width,
+            layout: { background: { type: 'solid', color: '#131722' }, textColor: '#9ca3af', fontSize: isMobile ? 10 : 12 },
+            grid: { vertLines: { color: '#1e2130' }, horzLines: { color: '#1e2130' } },
+            crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
+            handleScroll: { mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: false },
+            handleScale: { axisPressedMouseMove: true, mouseWheel: true, pinch: true },
+            timeScale: { borderColor: '#2d3250', timeVisible: false },
+            rightPriceScale: { borderColor: '#2d3250' },
+        };
+
+        _rdPriceChart = LightweightCharts.createChart(pBox, { ...common, height: pH });
+        _rdMaintChart = LightweightCharts.createChart(mBox, { ...common, height: mH });
+
+        const priceSeries = _rdPriceChart.addSeries(LightweightCharts.AreaSeries, {
+            lineColor: '#60a5fa',
+            topColor: 'rgba(96, 165, 250, 0.26)',
+            bottomColor: 'rgba(96, 165, 250, 0.02)',
+            lineWidth: 2,
+        });
+        priceSeries.setData(seriesData.map(d => ({ time: d.date, value: d.close })));
+
+        // 在大盤上標記歷次大斷頭／斷頭清洗點
+        const evList = (mr.events || []).filter(e => e.group === 'flush').slice().reverse();
+        const markers = evList.map(e => ({
+            time: e.date,
+            position: 'belowBar',
+            color: e.type === 'extreme_flush' ? '#ef4444' : '#f97316',
+            shape: 'arrowUp',
+            text: e.type === 'extreme_flush' ? '大斷頭' : '斷頭',
+        }));
+        if (markers.length && typeof LightweightCharts.createSeriesMarkers === 'function') {
+            LightweightCharts.createSeriesMarkers(priceSeries, markers);
+        }
+
+        const maintSeries = _rdMaintChart.addSeries(LightweightCharts.LineSeries, {
+            color: '#fb923c',
+            lineWidth: 2,
+            priceFormat: { type: 'custom', formatter: v => v.toFixed(0) + '%' },
+        });
+        maintSeries.setData(seriesData.map(d => ({ time: d.date, value: d.est_maint })));
+
+        [
+            { price: 155, color: 'rgba(234,179,8,0.55)', style: LightweightCharts.LineStyle.Dotted, title: '警戒 155%' },
+            { price: 145, color: 'rgba(249,115,22,0.75)', style: LightweightCharts.LineStyle.Dashed, title: '斷頭帶 145%' },
+            { price: 140, color: 'rgba(239,68,68,0.85)', style: LightweightCharts.LineStyle.Dashed, title: '大斷頭 140%' },
+        ].forEach(l => {
+            maintSeries.createPriceLine({
+                price: l.price,
+                color: l.color,
+                lineWidth: 1,
+                lineStyle: l.style,
+                axisLabelVisible: true,
+                title: l.title,
+            });
+        });
+
+        let syncing = false;
+        _rdPriceChart.timeScale().subscribeVisibleLogicalRangeChange(r => {
+            if (syncing || !r) return;
+            syncing = true; _rdMaintChart.timeScale().setVisibleLogicalRange(r); syncing = false;
+        });
+        _rdMaintChart.timeScale().subscribeVisibleLogicalRangeChange(r => {
+            if (syncing || !r) return;
+            syncing = true; _rdPriceChart.timeScale().setVisibleLogicalRange(r); syncing = false;
+        });
+
+        const updateHud = (t) => {
+            const d = byDate[t];
+            if (!d || !hud) return;
+            const mc = d.est_maint < 140 ? '#ef4444' : (d.est_maint < 145 ? '#f97316' : (d.est_maint < 155 ? '#eab308' : '#3fb950'));
+            hud.innerHTML =
+                `<span><strong>${d.date}</strong></span>` +
+                `<span>加權 <strong>${Number(d.close).toLocaleString('en-US', { maximumFractionDigits: 0 })}</strong></span>` +
+                `<span>估維持率 <strong style="color:${mc}">${d.est_maint}%</strong></span>` +
+                `<span style="color:#8b949e;">融資 ${d.balance_b}億 (3日 ${_fmtPct(d.chg_3d_pct)})</span>` +
+                `<span>實際後續：+5日 <strong style="color:${_retColor(d.fwd_5)}">${_fmtPct(d.fwd_5)}</strong> ｜ +20日 <strong style="color:${_retColor(d.fwd_20)}">${_fmtPct(d.fwd_20)}</strong> ｜ +60日 <strong style="color:${_retColor(d.fwd_60)}">${_fmtPct(d.fwd_60)}</strong></span>`;
+        };
+
+        _rdPriceChart.subscribeCrosshairMove(p => {
+            if (p.time && byDate[p.time]) {
+                updateHud(p.time);
+                _rdMaintChart.setCrosshairPosition(byDate[p.time].est_maint, p.time, maintSeries);
+            }
+        });
+        _rdMaintChart.subscribeCrosshairMove(p => {
+            if (p.time && byDate[p.time]) {
+                updateHud(p.time);
+                _rdPriceChart.setCrosshairPosition(byDate[p.time].close, p.time, priceSeries);
+            }
+        });
+
+        _rdPriceChart.timeScale().fitContent();
+        _rdMaintChart.timeScale().fitContent();
+        updateHud(seriesData[seriesData.length - 1].date);
+
+        _rdResizeObs = new ResizeObserver(entries => {
+            if (entries[0] && entries[0].contentRect.width > 0) {
+                const w = entries[0].contentRect.width;
+                if (_rdPriceChart) _rdPriceChart.applyOptions({ width: w });
+                if (_rdMaintChart) _rdMaintChart.applyOptions({ width: w });
+            }
+        });
+        _rdResizeObs.observe(pBox);
+    }
+
+    window.addEventListener('resize', () => {
+        if (_rdState.rendered) resizeRadarCharts();
     });
 """
 
@@ -3573,6 +4172,7 @@ def generate_html():
     flow_data = load_or_compute_capital_flow()
     flow_tab_html = render_capital_flow_tab(flow_data)
     accuracy_tab_html = render_accuracy_tab(backtest_data)
+    radar_tab_html = render_radar_backtest_tab(backtest_data)
     dashboard_data = fetch_dashboard_data()
     
     # Generate dashboard sections HTML
@@ -3991,9 +4591,10 @@ def generate_html():
 
     <nav class="portal-nav" aria-label="儀表板分頁">
         <div class="portal-nav-inner">
-            <button type="button" class="portal-tab-btn active" data-tab="dashboard" onclick="switchPortalTab('dashboard')">🧭 即時儀表板</button>
+            <button type="button" class="portal-tab-btn active" data-tab="dashboard" onclick="switchPortalTab('dashboard')">🧭 即時盤勢</button>
             <button type="button" class="portal-tab-btn" data-tab="flow" onclick="switchPortalTab('flow')">💸 資金流向</button>
             <button type="button" class="portal-tab-btn" data-tab="accuracy" onclick="switchPortalTab('accuracy')">🎯 情緒回測 <span class="tab-pill">1年</span></button>
+            <button type="button" class="portal-tab-btn" data-tab="radar" onclick="switchPortalTab('radar')">⚡ 雷達回測 <span class="tab-pill">2年</span></button>
         </div>
     </nav>
     
@@ -4253,6 +4854,7 @@ def generate_html():
     }}
     {ACCURACY_TAB_SCRIPT}
     {CAPITAL_FLOW_SCRIPT}
+    {RADAR_TAB_SCRIPT}
     </script>
     <main>
         <div id="tab-dashboard" class="tab-panel active">
@@ -4274,6 +4876,10 @@ def generate_html():
 
         <div id="tab-accuracy" class="tab-panel">
             {accuracy_tab_html}
+        </div>
+
+        <div id="tab-radar" class="tab-panel">
+            {radar_tab_html}
         </div>
     </main>
     <footer>

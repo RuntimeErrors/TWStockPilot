@@ -1095,6 +1095,275 @@ def _evaluate_benchmark(
 
 
 # ============================================================
+# 3.5 雷達歷史實測引擎（融資斷頭雷達 2年回測 ＋ 線圖破底／破底翻 2年回測）
+# ============================================================
+def evaluate_margin_radar_backtest(
+    df_margin: Optional[pd.DataFrame],
+    df_twii: Optional[pd.DataFrame],
+) -> Optional[dict]:
+    """對『⚡ 台股融資斷頭雷達』執行近 2 年嚴格因果歷史實測。"""
+    if (
+        df_margin is None or df_margin.empty
+        or df_twii is None or df_twii.empty
+        or not {"date", "name", "TodayBalance"}.issubset(df_margin.columns)
+    ):
+        return None
+
+    dm = df_margin[df_margin["name"] == "MarginPurchaseMoney"].copy()
+    if dm.empty or len(dm) < 40:
+        return None
+    for col in ("buy", "sell", "Return", "YesBalance", "TodayBalance"):
+        if col in dm.columns:
+            dm[col] = pd.to_numeric(dm[col], errors="coerce") / 1e8  # 元 -> 億元
+    dm = dm.dropna(subset=["TodayBalance"]).sort_values("date").drop_duplicates("date", keep="last").set_index("date")
+
+    tw = df_twii.copy()
+    if "Date" in tw.columns:
+        tw = tw.drop_duplicates("Date", keep="last").sort_values("Date").set_index("Date")
+    tw_close = pd.to_numeric(tw["Close"], errors="coerce").dropna().rename("Close")
+
+    j = dm.join(tw_close, how="inner").sort_index()
+    if len(j) < 45:
+        return None
+
+    # 滾動成本加權自算每日估計大盤融資維持率（初始 166.67%）
+    avg_cost = float(j["Close"].iloc[0])
+    est_maint_list: list[float] = []
+    for _, row in j.iterrows():
+        p_now = float(row["Close"])
+        bal_prev = float(row["YesBalance"]) if ("YesBalance" in row.index and pd.notna(row["YesBalance"])) else float(row["TodayBalance"])
+        buy_v = float(row["buy"]) if ("buy" in row.index and pd.notna(row["buy"])) else 0.0
+        sell_v = float(row["sell"]) if ("sell" in row.index and pd.notna(row["sell"])) else 0.0
+        ret_v = float(row["Return"]) if ("Return" in row.index and pd.notna(row["Return"])) else 0.0
+        rem = max(0.0, bal_prev - sell_v - ret_v)
+        tot = rem + buy_v
+        if tot > 0:
+            avg_cost = (rem * avg_cost + buy_v * p_now) / tot
+        maint = (p_now / avg_cost) * 166.67 if avg_cost > 0 else 166.67
+        est_maint_list.append(maint)
+
+    j["est_maint"] = est_maint_list
+    j["m_chg1_b"] = j["TodayBalance"] - j["YesBalance"] if "YesBalance" in j.columns else j["TodayBalance"].diff(1)
+    j["m_chg1_pct"] = j["m_chg1_b"] / j["TodayBalance"].shift(1) * 100.0
+    j["m_chg3_b"] = j["TodayBalance"].diff(3)
+    j["m_chg3_pct"] = j["TodayBalance"].pct_change(3) * 100.0
+    j["tw_chg1_pct"] = j["Close"].pct_change(1) * 100.0
+    j["tw_chg3_pct"] = j["Close"].pct_change(3) * 100.0
+    if "Return" in j.columns:
+        j["ret_ma20"] = j["Return"].rolling(20, min_periods=10).mean()
+        j["cash_repay_ratio"] = j["Return"] / j["ret_ma20"].replace(0, np.nan)
+    else:
+        j["cash_repay_ratio"] = np.nan
+
+    for h in HORIZONS:
+        j[f"fwd_{h}"] = j["Close"].pct_change(h).shift(-h) * 100.0
+
+    # 跳過前 15 個交易日作為成本加權暖身期
+    ev = j.iloc[15:].copy()
+    total_days = len(ev)
+    if total_days < 30:
+        return None
+
+    def _pkg(sub: pd.DataFrame) -> dict:
+        return {
+            "days": int(len(sub)),
+            "pct_days": _r(len(sub) / total_days * 100.0, 1),
+            "horizons": {str(h): _stats_for_returns(sub[f"fwd_{h}"]) for h in HORIZONS},
+        }
+
+    baseline = _pkg(ev)
+    lt140 = _pkg(ev[ev["est_maint"] < 140.0])
+    lt145 = _pkg(ev[ev["est_maint"] < 145.0])
+    mid_warn = _pkg(ev[(ev["est_maint"] >= 145.0) & (ev["est_maint"] < 155.0)])
+
+    # 5 級不重疊維持率區間表
+    bucket_defs = [
+        ("lt140", "🔴 全面大斷頭", "< 140%", "#ef4444", ev["est_maint"] < 140.0),
+        ("140_145", "🟠 斷頭清洗帶", "140% ~ 145%", "#f97316", (ev["est_maint"] >= 140.0) & (ev["est_maint"] < 145.0)),
+        ("145_150", "🟡 追繳深警戒", "145% ~ 150%", "#eab308", (ev["est_maint"] >= 145.0) & (ev["est_maint"] < 150.0)),
+        ("150_155", "🟡 初跌警戒區", "150% ~ 155%", "#ca8a04", (ev["est_maint"] >= 150.0) & (ev["est_maint"] < 155.0)),
+        ("ge155", "🟢 槓桿安全區", ">= 155%", "#22c55e", ev["est_maint"] >= 155.0),
+    ]
+    buckets = []
+    for key, label, rng, color, mask in bucket_defs:
+        sub = ev[mask]
+        pk = _pkg(sub)
+        buckets.append({"key": key, "label": label, "range": rng, "color": color, **pk})
+
+    # 萃取獨立波段斷頭／減肥事件（冷卻期 8 交易日；且同波段若從初跌升級為大斷頭仍記錄大斷頭）
+    events: list[dict] = []
+    last_idx = {"extreme_flush": -99, "flush_active": -99, "early_flush": -99}
+    dates = list(ev.index)
+    for i, dt in enumerate(dates):
+        r = ev.loc[dt]
+        mv = float(r["est_maint"])
+        c1p = float(r["m_chg1_pct"]) if pd.notna(r["m_chg1_pct"]) else 0.0
+        c3p = float(r["m_chg3_pct"]) if pd.notna(r["m_chg3_pct"]) else 0.0
+        tw3 = float(r["tw_chg3_pct"]) if pd.notna(r["tw_chg3_pct"]) else 0.0
+        fr3 = _r(abs(c3p) / abs(tw3), 2) if (tw3 <= -0.5 and c3p < 0) else None
+
+        ev_type = ev_label = ev_group = None
+        if (mv < 140.0 or (mv < 145.0 and (c1p <= -7.0 or c3p <= -12.0))) and (i - last_idx["extreme_flush"] >= 8):
+            ev_type, ev_label, ev_group = "extreme_flush", "🔴 全面大斷頭", "flush"
+            last_idx["extreme_flush"] = i
+            last_idx["flush_active"] = i
+        elif (mv < 145.0 or (mv < 150.0 and (c1p <= -4.0 or c3p <= -8.0))) and (i - last_idx["flush_active"] >= 8):
+            ev_type, ev_label, ev_group = "flush_active", "🟠 斷頭清洗", "flush"
+            last_idx["flush_active"] = i
+        elif mv >= 145.0 and (c1p <= -2.5 or c3p <= -5.0) and (i - last_idx["early_flush"] >= 10) and (i - last_idx["flush_active"] >= 5):
+            ev_type, ev_label, ev_group = "early_flush", "🟡 初跌融資大減", "early"
+            last_idx["early_flush"] = i
+
+        if ev_type:
+            f5 = _r(r["fwd_5"], 2)
+            f10 = _r(r["fwd_10"], 2)
+            f20 = _r(r["fwd_20"], 2)
+            f60 = _r(r["fwd_60"], 2)
+            events.append({
+                "date": dt,
+                "type": ev_type,
+                "group": ev_group,
+                "label": ev_label,
+                "close": _r(r["Close"], 1),
+                "est_maint": _r(mv, 1),
+                "chg_1d_b": _r(r["m_chg1_b"], 1),
+                "chg_1d_pct": _r(c1p, 2),
+                "chg_3d_pct": _r(c3p, 2),
+                "flush_ratio_3d": fr3,
+                "cash_repay_ratio": _r(r["cash_repay_ratio"], 2),
+                "fwd_5": f5,
+                "fwd_10": f10,
+                "fwd_20": f20,
+                "fwd_60": f60,
+                "rebound_20": None if f20 is None else (f20 > 0),
+                "rebound_5": None if f5 is None else (f5 > 0),
+            })
+
+    events_sorted = list(reversed(events))
+
+    # 每日序列（供前端雙圖聯動走勢圖）
+    daily_series = []
+    for dt, r in ev.iterrows():
+        daily_series.append({
+            "date": dt,
+            "close": _r(r["Close"], 2),
+            "est_maint": _r(r["est_maint"], 1),
+            "balance_b": _r(r["TodayBalance"], 1),
+            "chg_3d_pct": _r(r["m_chg3_pct"], 2),
+            "fwd_5": _r(r["fwd_5"], 2),
+            "fwd_20": _r(r["fwd_20"], 2),
+            "fwd_60": _r(r["fwd_60"], 2),
+        })
+
+    return {
+        "start_date": str(ev.index[0]),
+        "end_date": str(ev.index[-1]),
+        "trading_days": total_days,
+        "latest_est_maint": _r(ev["est_maint"].iloc[-1], 1),
+        "min_est_maint": _r(ev["est_maint"].min(), 1),
+        "baseline": baseline,
+        "summary_cards": {
+            "lt140": lt140,
+            "lt145": lt145,
+            "warn_145_155": mid_warn,
+        },
+        "buckets": buckets,
+        "events": events_sorted,
+        "daily_series": daily_series,
+    }
+
+
+def evaluate_structure_radar_backtest(indices_dfs: dict[str, pd.DataFrame]) -> dict:
+    """回測過去 ~2 年五大指數出現『🔻 確認破底』與『⚡ 破底翻（假破底）』後的 5/10/20 日實際表現。"""
+    out_by_sym: dict[str, dict] = {}
+    for meta in MONITORED_INDICES:
+        sym = meta["symbol"]
+        df = indices_dfs.get(sym)
+        if df is None or df.empty or len(df) < 60:
+            continue
+        d = df.copy()
+        if "Date" in d.columns:
+            d = d.drop_duplicates("Date", keep="last").sort_values("Date").reset_index(drop=True)
+        for col in ("Close", "Low"):
+            d[col] = pd.to_numeric(d[col], errors="coerce")
+        d = d.dropna(subset=["Close", "Low"]).reset_index(drop=True)
+        if len(d) < 60:
+            continue
+
+        for h in (5, 10, 20):
+            d[f"fwd_{h}"] = d["Close"].pct_change(h).shift(-h) * 100.0
+
+        lows = d["Low"].to_numpy(dtype=float)
+        closes = d["Close"].to_numpy(dtype=float)
+        dates = [str(x) for x in d["Date"].tolist()]
+
+        bd_rows = []
+        sp_rows = []
+        ev_list = []
+        last_bd_i = -99
+        last_sp_i = -99
+
+        for i in range(25, len(d)):
+            prev_20_low = float(np.min(lows[i - 20 : i]))
+            prev_c = float(closes[i - 1])
+            c_i = float(closes[i])
+            l_i = float(lows[i])
+
+            if prev_c >= prev_20_low and c_i < prev_20_low * 0.995 and (i - last_bd_i >= 8):
+                row_ev = {
+                    "date": dates[i],
+                    "type": "breakdown",
+                    "label": "🔻 確認破底",
+                    "close": _r(c_i, 2),
+                    "ref_low": _r(prev_20_low, 2),
+                    "fwd_5": _r(d["fwd_5"].iloc[i], 2),
+                    "fwd_10": _r(d["fwd_10"].iloc[i], 2),
+                    "fwd_20": _r(d["fwd_20"].iloc[i], 2),
+                }
+                bd_rows.append(row_ev)
+                ev_list.append(row_ev)
+                last_bd_i = i
+            elif (
+                (l_i < prev_20_low * 0.997 and c_i >= prev_20_low * 1.001)
+                or (prev_c < prev_20_low and c_i >= prev_20_low * 1.002 and i - last_bd_i <= 5)
+            ) and (i - last_sp_i >= 8):
+                row_ev = {
+                    "date": dates[i],
+                    "type": "spring",
+                    "label": "⚡ 破底翻",
+                    "close": _r(c_i, 2),
+                    "ref_low": _r(prev_20_low, 2),
+                    "fwd_5": _r(d["fwd_5"].iloc[i], 2),
+                    "fwd_10": _r(d["fwd_10"].iloc[i], 2),
+                    "fwd_20": _r(d["fwd_20"].iloc[i], 2),
+                }
+                sp_rows.append(row_ev)
+                ev_list.append(row_ev)
+                last_sp_i = i
+
+        def _agg(rows: list[dict]) -> dict:
+            if not rows:
+                return {"count": 0, "horizons": {str(h): _stats_for_returns(pd.Series(dtype=float)) for h in (5, 10, 20)}}
+            rdf = pd.DataFrame(rows)
+            return {
+                "count": len(rows),
+                "horizons": {str(h): _stats_for_returns(rdf[f"fwd_{h}"]) for h in (5, 10, 20)},
+            }
+
+        out_by_sym[sym] = {
+            "symbol": sym,
+            "name": meta["name"],
+            "start_date": dates[25],
+            "end_date": dates[-1],
+            "breakdown": _agg(bd_rows),
+            "spring": _agg(sp_rows),
+            "events": list(reversed(ev_list))[:25],
+        }
+
+    return out_by_sym
+
+
+# ============================================================
 # 4. 主進入點：可接受已抓取資料，亦可獨立抓取
 # ============================================================
 def run_sentiment_backtest(
@@ -1105,9 +1374,10 @@ def run_sentiment_backtest(
     hy_series: Optional[pd.Series] = None,
     chips_raw: Optional[tuple[Optional[pd.DataFrame], Optional[pd.DataFrame], Optional[pd.DataFrame]]] = None,
 ) -> Optional[dict]:
-    """執行近一年情緒指標準確度回測，輸出結構化報告（含 ^TWII 與 ^GSPC 雙基準）。"""
+    """執行近一年情緒指標準確度回測＋近兩年融資斷頭與破底翻雷達回測。"""
     now = datetime.now(TW_TZ)
     sd_540 = (now - timedelta(days=540)).strftime("%Y-%m-%d")
+    sd_730 = (now - timedelta(days=730)).strftime("%Y-%m-%d")
 
     indices_dfs = dict(indices_dfs) if indices_dfs else {}
 
@@ -1133,7 +1403,7 @@ def run_sentiment_backtest(
         if chips_raw is None:
             futs["inst"] = ex.submit(_finmind_get, "TaiwanStockTotalInstitutionalInvestors", sd_540)
             futs["fut"] = ex.submit(_finmind_get, "TaiwanFuturesInstitutionalInvestors", sd_540, "TX")
-            futs["margin"] = ex.submit(_finmind_get, "TaiwanStockTotalMarginPurchaseShortSale", sd_540)
+            futs["margin"] = ex.submit(_finmind_get, "TaiwanStockTotalMarginPurchaseShortSale", sd_730)
 
         df_inst = chips_raw[0] if chips_raw else None
         df_fut = chips_raw[1] if chips_raw else None
@@ -1227,12 +1497,20 @@ def run_sentiment_backtest(
         "tw_chips_days": int(len(chips_score_series)),
     }
 
+    # 6. 近 2 年雷達歷史回測（融資斷頭雷達 ＋ 五大指數破底／破底翻雷達）
+    margin_radar_bt = evaluate_margin_radar_backtest(df_margin, indices_dfs.get("^TWII"))
+    structure_radar_bt = evaluate_structure_radar_backtest(indices_dfs)
+
     result = {
         "updated_at": now.strftime("%Y-%m-%d %H:%M (UTC+8)"),
         "updated_iso": now.isoformat(),
         "default_benchmark": "^TWII" if "^TWII" in benchmarks else next(iter(benchmarks.keys())),
         "data_sources": data_sources_used,
         "benchmarks": benchmarks,
+        "radar_backtest": {
+            "margin_radar": margin_radar_bt,
+            "structure_radar": structure_radar_bt,
+        },
     }
 
     if save_json:

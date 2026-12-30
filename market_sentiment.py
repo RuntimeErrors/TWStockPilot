@@ -630,11 +630,12 @@ def fetch_tw_chips_sentiment(return_raw: bool = False) -> dict:
     三大法人、期貨與融資抓取 540 日資料（嚴格因果 240 日滾動百分位，即時分數仍取近 240 日）。"""
     now = datetime.now(TW_TZ)
     sd_540 = (now - timedelta(days=540)).strftime("%Y-%m-%d")
+    sd_730 = (now - timedelta(days=730)).strftime("%Y-%m-%d")
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
         f_inst = ex.submit(_finmind_get, "TaiwanStockTotalInstitutionalInvestors", sd_540)
         f_fut = ex.submit(_finmind_get, "TaiwanFuturesInstitutionalInvestors", sd_540, "TX")
-        f_margin = ex.submit(_finmind_get, "TaiwanStockTotalMarginPurchaseShortSale", sd_540)
+        f_margin = ex.submit(_finmind_get, "TaiwanStockTotalMarginPurchaseShortSale", sd_730)
 
         df_inst = f_inst.result()
         df_fut = f_fut.result()
