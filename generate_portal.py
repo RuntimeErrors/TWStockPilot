@@ -997,8 +997,94 @@ def render_sentiment_section(sentiment: dict, backtest: dict = None) -> str:
             <div class="mini-sub">{m_sub}</div>
         </div>"""
 
-    # 3.5) 大盤結構強化卡片：市場廣度（漲跌家數）/ 選擇權 P/C Ratio / 拉積盤偵測 / 上市全市場估值
+    # 3.4) ⚡ 融資斷頭雷達（全寬獨立卡片：自算估計維持率進度條＋3日減肥＋清洗比＋現償倍數）
     internals = sentiment.get("market_internals") or {}
+    mradar = internals.get("margin_radar") or chips.get("margin_radar")
+    margin_radar_html = ""
+    if mradar and mradar.get("est_maint") is not None:
+        mr_v = float(mradar["est_maint"])
+        mr_tone = mradar.get("tone", "safe")
+        mr_color = {
+            "extreme": "#ef4444",
+            "flush": "#f97316",
+            "warn": "#eab308",
+            "safe": "#22c55e",
+        }.get(mr_tone, "#22c55e")
+        mr_badge_cls = "badge-bear" if mr_tone in ("extreme", "flush") else ("badge-neutral" if mr_tone == "warn" else "badge-bull")
+        # 進度條對應 125% ~ 175%（130%=10%, 140%=30%, 145%=40%, 155%=60%, 166.7%=83.4%）
+        mr_ptr = max(2.0, min(98.0, (mr_v - 125.0) / 50.0 * 100.0))
+        mr_5d_chg = mradar.get("est_maint_chg_5d")
+        mr_5d_txt = f"5日 {mr_5d_chg:+.1f}%" if mr_5d_chg is not None else ""
+        c1p = mradar.get("chg_1d_pct")
+        c3p = mradar.get("chg_3d_pct")
+        c3b = mradar.get("chg_3d_b")
+        c3_color = "#f85149" if (c3p is not None and c3p < 0) else "#3fb950"
+        c3_txt = f"{c3p:+.2f}%" if c3p is not None else "—"
+        c3_sub = f"{c3b:+.1f}億" if c3b is not None else ""
+
+        fr = mradar.get("flush_ratio_3d")
+        fr_txt = f"{fr:.2f}x" if fr is not None else "無下跌清洗"
+        fr_color = "#3fb950" if (fr is not None and fr >= 1.5) else "#c9d1d9"
+
+        cr_r = mradar.get("cash_repay_ratio")
+        cr_b = mradar.get("cash_repay_b")
+        cr_txt = f"{cr_r:.2f}x" if cr_r is not None else "—"
+        cr_color = "#f59e0b" if (cr_r is not None and cr_r >= 2.0) else "#c9d1d9"
+        cr_sub = f"今日 {cr_b:.1f}億" if cr_b is not None else ""
+
+        dist145 = mradar.get("dist_to_145_pct")
+        dist_txt = f"距145%斷頭帶 {dist145:+.1f}%" if dist145 is not None else ""
+
+        margin_radar_html = f"""
+        <div class="margin-radar-card mr-{mr_tone}">
+            <div class="mr-top">
+                <div>
+                    <div class="mr-title">⚡ 台股融資斷頭雷達 <span class="sym-sub">({mradar.get('date', '')} · 成本加權估計)</span></div>
+                    <div class="mr-val-row">
+                        <strong style="color:{mr_color};font-size:1.55rem;">{mr_v:.1f}%</strong>
+                        <span class="mini-unit">估計大盤融資維持率</span>
+                        {f"<span class='mr-sub-chip'>{mr_5d_txt}</span>" if mr_5d_txt else ""}
+                        {f"<span class='mr-sub-chip'>{dist_txt}</span>" if dist_txt else ""}
+                    </div>
+                </div>
+                <span class="trend-badge {mr_badge_cls}" style="font-size:0.84rem;padding:4px 11px;">{mradar.get('label', '')}</span>
+            </div>
+            <div class="mr-bar-wrap">
+                <div class="mr-bar">
+                    <div class="mr-tick-line" style="left:30%;" title="140% 大斷頭"></div>
+                    <div class="mr-tick-line" style="left:40%;" title="145% 斷頭線"></div>
+                    <div class="mr-tick-line" style="left:60%;" title="155% 追繳警戒"></div>
+                    <div class="gauge-pointer" style="left:{mr_ptr:.1f}%;"></div>
+                </div>
+                <div class="gauge-ticks">
+                    <span>125%</span>
+                    <span style="color:#f85149;">140% 大斷頭</span>
+                    <span style="color:#fb923c;">145% 斷頭帶</span>
+                    <span style="color:#eab308;">155% 警戒</span>
+                    <span style="color:#3fb950;">175% 安全</span>
+                </div>
+            </div>
+            <div class="mr-metrics">
+                <div class="mr-m-item">
+                    <span>3日融資變動</span>
+                    <strong style="color:{c3_color};">{c3_txt}</strong>
+                    <small>{c3_sub}｜日 {f'{c1p:+.2f}%' if c1p is not None else '—'}</small>
+                </div>
+                <div class="mr-m-item">
+                    <span>籌碼清洗比 (3日)</span>
+                    <strong style="color:{fr_color};">{fr_txt}</strong>
+                    <small>&gt;1.5x 代表散戶加速停損</small>
+                </div>
+                <div class="mr-m-item">
+                    <span>現償補錢倍數</span>
+                    <strong style="color:{cr_color};">{cr_txt}</strong>
+                    <small>{cr_sub}（&gt;=2x 補繳潮）</small>
+                </div>
+            </div>
+            <div class="mr-hint">💡 {mradar.get('hint', '')}</div>
+        </div>"""
+
+    # 3.5) 大盤結構強化卡片：市場廣度（漲跌家數）/ 選擇權 P/C Ratio / 拉積盤偵測 / 上市全市場估值
     br = internals.get("breadth")
     pcr = internals.get("put_call_ratio")
     mval = internals.get("valuation")
@@ -1097,6 +1183,8 @@ def render_sentiment_section(sentiment: dict, backtest: dict = None) -> str:
         <div class="sentiment-mini-grid">
             {detail_cards}
         </div>
+
+        {margin_radar_html}
 
         {internals_section}
 
@@ -2886,6 +2974,65 @@ CAPITAL_FLOW_CSS = """
             color: #8b949e;
             border: 1px solid #30363d;
         }
+        /* ── 融資斷頭雷達卡片 ── */
+        .margin-radar-card {
+            background: #161b22;
+            border: 1px solid #30363d;
+            border-radius: 12px;
+            padding: 1.15rem 1.3rem;
+            margin-bottom: 1.15rem;
+            display: flex;
+            flex-direction: column;
+            gap: 0.72rem;
+        }
+        .margin-radar-card.mr-extreme { border-left: 4px solid #ef4444; background: rgba(239, 68, 68, 0.06); }
+        .margin-radar-card.mr-flush { border-left: 4px solid #f97316; background: rgba(249, 115, 22, 0.06); }
+        .margin-radar-card.mr-warn { border-left: 4px solid #eab308; background: rgba(234, 179, 8, 0.05); }
+        .margin-radar-card.mr-safe { border-left: 4px solid #22c55e; }
+        .mr-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 0.7rem; flex-wrap: wrap; }
+        .mr-title { font-size: 0.88rem; font-weight: 700; color: #f0f6fc; margin-bottom: 0.25rem; }
+        .mr-val-row { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0.45rem; }
+        .mr-sub-chip {
+            font-size: 0.73rem;
+            color: #c9d1d9;
+            background: #0d1117;
+            border: 1px solid #21262d;
+            padding: 2px 7px;
+            border-radius: 999px;
+        }
+        .mr-bar-wrap { margin-top: 0.1rem; }
+        .mr-bar {
+            position: relative;
+            height: 11px;
+            border-radius: 999px;
+            background: linear-gradient(90deg, #ef4444 0%, #ef4444 30%, #f97316 40%, #eab308 60%, #22c55e 82%, #10b981 100%);
+        }
+        .mr-tick-line {
+            position: absolute;
+            top: 0;
+            bottom: 0;
+            width: 1.5px;
+            background: rgba(13, 17, 23, 0.75);
+        }
+        .mr-metrics {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 0.65rem;
+        }
+        .mr-m-item {
+            background: #0d1117;
+            border: 1px solid #21262d;
+            border-radius: 8px;
+            padding: 0.58rem 0.75rem;
+            display: flex;
+            flex-direction: column;
+            gap: 1px;
+        }
+        .mr-m-item span { font-size: 0.72rem; color: #8b949e; }
+        .mr-m-item strong { font-size: 1.02rem; }
+        .mr-m-item small { font-size: 0.69rem; color: #8b949e; }
+        .mr-hint { font-size: 0.79rem; color: #c9d1d9; line-height: 1.5; }
+
         /* ── 大盤市場廣度／估值結構卡片與破底結構列 ── */
         .internals-grid {
             display: grid;
@@ -3074,6 +3221,10 @@ CAPITAL_FLOW_CSS = """
             .s5d-holiday-bar { margin-top: 0.65rem; padding-top: 0.55rem; font-size: 0.72rem; }
             .s5d-h-pill { font-size: 0.68rem; padding: 2px 7px; }
             .internals-grid { grid-template-columns: 1fr; gap: 0.65rem; margin-bottom: 1rem; }
+            .margin-radar-card { padding: 0.95rem 0.9rem; margin-bottom: 0.85rem; }
+            .mr-metrics { grid-template-columns: 1fr; gap: 0.45rem; }
+            .mr-m-item { flex-direction: row; justify-content: space-between; align-items: center; flex-wrap: wrap; padding: 0.5rem 0.68rem; }
+            .mr-m-item small { width: 100%; }
         }
 """
 

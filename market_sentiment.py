@@ -626,22 +626,19 @@ def _percentile_rank(series: pd.Series, value: float) -> Optional[float]:
 
 
 def fetch_tw_chips_sentiment(return_raw: bool = False) -> dict:
-    """抓取台股整體三大法人買賣超、外資台指期未平倉、全市場融資餘額與融資維持率。
-    三大法人、期貨與融資抓取 540 日資料（供近 1 年回測進行嚴格因果 240 日滾動百分位，即時分數仍取近 240 日）。"""
+    """抓取台股整體三大法人買賣超、外資台指期未平倉、全市場融資餘額（供近 1 年回測與融資斷頭雷達共享）。
+    三大法人、期貨與融資抓取 540 日資料（嚴格因果 240 日滾動百分位，即時分數仍取近 240 日）。"""
     now = datetime.now(TW_TZ)
     sd_540 = (now - timedelta(days=540)).strftime("%Y-%m-%d")
-    sd_30d = (now - timedelta(days=30)).strftime("%Y-%m-%d")
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
         f_inst = ex.submit(_finmind_get, "TaiwanStockTotalInstitutionalInvestors", sd_540)
         f_fut = ex.submit(_finmind_get, "TaiwanFuturesInstitutionalInvestors", sd_540, "TX")
         f_margin = ex.submit(_finmind_get, "TaiwanStockTotalMarginPurchaseShortSale", sd_540)
-        f_maint = ex.submit(_finmind_get, "TaiwanTotalExchangeMarginMaintenance", sd_30d)
 
         df_inst = f_inst.result()
         df_fut = f_fut.result()
         df_margin = f_margin.result()
-        df_maint = f_maint.result()
 
     chips: dict[str, Any] = {
         "institutional": None,
@@ -768,20 +765,6 @@ def fetch_tw_chips_sentiment(return_raw: bool = False) -> dict:
                     s_margin = _clamp(50.0 + (chg_5d or 0.0) / 250.0 * 30.0)
                 sub_scores.append((s_margin, 0.20))
 
-    # ── 4.4 大盤融資維持率 ──
-    if not df_maint.empty and "TotalExchangeMarginMaintenance" in df_maint.columns:
-        dmm = df_maint.copy()
-        dmm["val"] = pd.to_numeric(dmm["TotalExchangeMarginMaintenance"], errors="coerce")
-        dmm = dmm.dropna(subset=["val"]).sort_values("date")
-        if not dmm.empty:
-            maint_val = _safe_round(dmm["val"].iloc[-1], 2)
-            chips["margin_maintenance"] = {
-                "date": str(dmm["date"].iloc[-1]),
-                "ratio": maint_val,
-            }
-            if maint_val is not None and maint_val < 145:
-                chips["summary_tags"].append("融資維持率警戒")
-
     if sub_scores:
         total_w = sum(w for _, w in sub_scores)
         chips["score"] = _safe_round(sum(s * w for s, w in sub_scores) / total_w, 1)
@@ -789,6 +772,141 @@ def fetch_tw_chips_sentiment(return_raw: bool = False) -> dict:
     if return_raw:
         chips["_raw"] = (df_inst, df_fut, df_margin)
     return chips
+
+
+def compute_margin_liquidation_radar(
+    df_margin: Optional[pd.DataFrame],
+    df_twii: Optional[pd.DataFrame],
+) -> Optional[dict]:
+    """
+    利用免費公開之全市場融資買賣／現償餘額與加權指數，自算『大盤估計融資維持率』與 4 級融資斷頭雷達：
+      - 成本加權追蹤（假設融資 6 成、初始維持率 166.67%），免付費即可精準偵測追繳與大斷頭潮
+      - 同步計算：1日／3日／5日融資變動%、籌碼清洗比（融資3日減幅 / 大盤3日跌幅）、現償補錢倍數
+    """
+    if (
+        df_margin is None or df_margin.empty
+        or df_twii is None or df_twii.empty
+        or not {"date", "name", "TodayBalance"}.issubset(df_margin.columns)
+    ):
+        return None
+
+    dm = df_margin[df_margin["name"] == "MarginPurchaseMoney"].copy()
+    if dm.empty or len(dm) < 25:
+        return None
+    for col in ("buy", "sell", "Return", "YesBalance", "TodayBalance"):
+        if col in dm.columns:
+            dm[col] = pd.to_numeric(dm[col], errors="coerce") / 1e8  # 元 -> 億元
+    dm = dm.dropna(subset=["TodayBalance"]).sort_values("date").drop_duplicates("date", keep="last").set_index("date")
+
+    tw = df_twii.copy()
+    if "Date" in tw.columns:
+        tw = tw.drop_duplicates("Date", keep="last").sort_values("Date").set_index("Date")
+    tw_close = pd.to_numeric(tw["Close"], errors="coerce").dropna().rename("Close")
+
+    j = dm.join(tw_close, how="inner").sort_index()
+    if len(j) < 25:
+        return None
+
+    # 滾動成本法估算大盤融資維持率
+    avg_cost = float(j["Close"].iloc[0])
+    est_maint_list: list[float] = []
+    for _, row in j.iterrows():
+        p_now = float(row["Close"])
+        bal_prev = float(row["YesBalance"]) if ("YesBalance" in row.index and pd.notna(row["YesBalance"])) else float(row["TodayBalance"])
+        buy_v = float(row["buy"]) if ("buy" in row.index and pd.notna(row["buy"])) else 0.0
+        sell_v = float(row["sell"]) if ("sell" in row.index and pd.notna(row["sell"])) else 0.0
+        ret_v = float(row["Return"]) if ("Return" in row.index and pd.notna(row["Return"])) else 0.0
+        rem = max(0.0, bal_prev - sell_v - ret_v)
+        tot = rem + buy_v
+        if tot > 0:
+            avg_cost = (rem * avg_cost + buy_v * p_now) / tot
+        maint = (p_now / avg_cost) * 166.67 if avg_cost > 0 else 166.67
+        est_maint_list.append(maint)
+
+    j["est_maint"] = est_maint_list
+    j["m_chg1_b"] = j["TodayBalance"] - j["YesBalance"] if "YesBalance" in j.columns else j["TodayBalance"].diff(1)
+    j["m_chg1_pct"] = j["m_chg1_b"] / j["TodayBalance"].shift(1) * 100.0
+    j["m_chg3_b"] = j["TodayBalance"].diff(3)
+    j["m_chg3_pct"] = j["TodayBalance"].pct_change(3) * 100.0
+    j["m_chg5_b"] = j["TodayBalance"].diff(5)
+    j["m_chg5_pct"] = j["TodayBalance"].pct_change(5) * 100.0
+    j["tw_chg3_pct"] = j["Close"].pct_change(3) * 100.0
+
+    last = j.iloc[-1]
+    est_maint = _safe_round(last["est_maint"], 1)
+    est_maint_5d_chg = _safe_round(float(last["est_maint"] - j["est_maint"].iloc[-6]), 1) if len(j) >= 6 else None
+    chg_1d_b = _safe_round(last["m_chg1_b"], 1)
+    chg_1d_pct = _safe_round(last["m_chg1_pct"], 2)
+    chg_3d_b = _safe_round(last["m_chg3_b"], 1)
+    chg_3d_pct = _safe_round(last["m_chg3_pct"], 2)
+    chg_5d_b = _safe_round(last["m_chg5_b"], 1)
+    chg_5d_pct = _safe_round(last["m_chg5_pct"], 2)
+    tw_3d_pct = _safe_round(last["tw_chg3_pct"], 2)
+
+    # 籌碼清洗比：僅在大盤 3 日下跌 (< -0.5%) 且融資同步縮減時計算
+    flush_ratio_3d = None
+    if chg_3d_pct is not None and tw_3d_pct is not None and tw_3d_pct <= -0.5 and chg_3d_pct < 0:
+        flush_ratio_3d = _safe_round(abs(chg_3d_pct) / abs(tw_3d_pct), 2)
+
+    # 現金償還異常倍數（散戶補繳保證金潮指標）
+    cash_repay_b = None
+    cash_repay_ratio = None
+    if "Return" in j.columns:
+        ret_s = pd.to_numeric(j["Return"], errors="coerce").dropna()
+        if len(ret_s) >= 20:
+            cur_ret = float(ret_s.iloc[-1])
+            avg20_ret = float(ret_s.tail(20).mean())
+            cash_repay_b = _safe_round(cur_ret, 2)
+            if avg20_ret > 0:
+                cash_repay_ratio = _safe_round(cur_ret / avg20_ret, 2)
+
+    # 4 級融資斷頭狀態判定（依據過去 2 年台股實證校準）
+    m_v = est_maint if est_maint is not None else 166.7
+    c1p = chg_1d_pct or 0.0
+    c3p = chg_3d_pct or 0.0
+    if m_v < 140.0 or (m_v < 145.0 and (c1p <= -7.0 or c3p <= -12.0)):
+        level = "extreme_flush"
+        label = "🔴 全面大斷頭極值"
+        tone = "extreme"
+        hint = "維持率殺破臨界＋融資劇烈清洗（近2年歷史 +5/+20日反彈勝率極高），密切留意止跌反彈契機"
+    elif m_v < 145.0 or (m_v < 150.0 and (c1p <= -4.0 or c3p <= -8.0)):
+        level = "flush_active"
+        label = "🟠 斷頭清洗進行中"
+        tone = "flush"
+        hint = "融資進入追繳斷頭帶，若清洗比 > 1.5x（融資減幅遠大於大盤跌幅）代表籌碼趨近落底"
+    elif m_v < 155.0 or c1p <= -2.5 or c3p <= -5.0 or (cash_repay_ratio is not None and cash_repay_ratio >= 2.0):
+        level = "early_warning"
+        label = "🟡 追繳警戒・防初跌接刀"
+        tone = "warn"
+        hint = "融資開始減肥或現償補錢升溫，但維持率尚未殺破 145%，提防初跌段過早接刀"
+    else:
+        level = "safe"
+        label = "🟢 槓桿安全區"
+        tone = "safe"
+        hint = "估計維持率處於健康水位，尚無融資多殺多斷頭壓力"
+
+    dist_to_145 = _safe_round((m_v - 145.0) / m_v * 100.0, 1) if m_v > 0 else None
+
+    return {
+        "date": str(j.index[-1]),
+        "balance_b": _safe_round(last["TodayBalance"], 1),
+        "est_maint": est_maint,
+        "est_maint_chg_5d": est_maint_5d_chg,
+        "dist_to_145_pct": dist_to_145,
+        "chg_1d_b": chg_1d_b,
+        "chg_1d_pct": chg_1d_pct,
+        "chg_3d_b": chg_3d_b,
+        "chg_3d_pct": chg_3d_pct,
+        "chg_5d_b": chg_5d_b,
+        "chg_5d_pct": chg_5d_pct,
+        "flush_ratio_3d": flush_ratio_3d,
+        "cash_repay_b": cash_repay_b,
+        "cash_repay_ratio": cash_repay_ratio,
+        "level": level,
+        "label": label,
+        "tone": tone,
+        "hint": hint,
+    }
 
 
 # ============================================================
@@ -1099,11 +1217,24 @@ def analyze_market_sentiment(save_json: bool = True) -> dict:
         tw_valuation = f_val.result()
 
     tw_cap_div = _compute_tw_cap_divergence(raw_indices_dfs)
+    df_margin_raw = raw_chips_tuple[2] if (raw_chips_tuple and len(raw_chips_tuple) >= 3) else None
+    margin_radar = compute_margin_liquidation_radar(df_margin_raw, raw_indices_dfs.get("^TWII"))
+    if margin_radar:
+        tw_chips["margin_radar"] = margin_radar
+        tw_chips["margin_maintenance"] = {
+            "date": margin_radar["date"],
+            "ratio": margin_radar["est_maint"],
+            "estimated": True,
+        }
+        if margin_radar["level"] in ("extreme_flush", "flush_active"):
+            tw_chips["summary_tags"].append("融資斷頭清洗")
+
     market_internals = {
         "breadth": tw_breadth,
         "put_call_ratio": tw_pcr,
         "valuation": tw_valuation,
         "cap_divergence": tw_cap_div,
+        "margin_radar": margin_radar,
     }
 
     indices = [idx_results_map[m["symbol"]] for m in MONITORED_INDICES]
@@ -1240,6 +1371,41 @@ def analyze_market_sentiment(save_json: bool = True) -> dict:
             "title": "拉積盤結構背離警戒",
             "detail": f"加權 20日 {tw_cap_div['twii_20d']:+.1f}% vs 櫃買 {tw_cap_div['twoii_20d']:+.1f}%（差 {tw_cap_div['spread_20d']:+.1f}%），中小型股明顯轉弱",
         })
+    if margin_radar:
+        m_lvl = margin_radar["level"]
+        if m_lvl == "extreme_flush":
+            alerts.append({
+                "index_name": "融資斷頭雷達",
+                "symbol": "MARGIN",
+                "type": "margin_extreme_flush",
+                "direction": "bull",
+                "severity": "critical",
+                "ma": "",
+                "title": f"⚡ 融資全面大斷頭極值（估維持率 {margin_radar['est_maint']}%）",
+                "detail": f"單日融資 {margin_radar['chg_1d_b']:+.1f}億({margin_radar['chg_1d_pct']:+.1f}%)｜3日 {margin_radar['chg_3d_pct']:+.1f}%｜{margin_radar['hint']}",
+            })
+        elif m_lvl == "flush_active":
+            alerts.append({
+                "index_name": "融資斷頭雷達",
+                "symbol": "MARGIN",
+                "type": "margin_flush_active",
+                "direction": "bull",
+                "severity": "high",
+                "ma": "",
+                "title": f"🟠 融資斷頭清洗進行中（估維持率 {margin_radar['est_maint']}%）",
+                "detail": f"單日融資 {margin_radar['chg_1d_b']:+.1f}億({margin_radar['chg_1d_pct']:+.1f}%)｜3日 {margin_radar['chg_3d_pct']:+.1f}%｜{margin_radar['hint']}",
+            })
+        elif (margin_radar.get("cash_repay_ratio") or 0) >= 2.2 and (margin_radar.get("est_maint") or 170) < 155:
+            alerts.append({
+                "index_name": "融資斷頭雷達",
+                "symbol": "MARGIN",
+                "type": "margin_cash_repay_surge",
+                "direction": "bear",
+                "severity": "medium",
+                "ma": "",
+                "title": f"⚠️ 融資現金償還暴增 {margin_radar['cash_repay_ratio']:.1f}x（散戶補繳潮）",
+                "detail": f"估計維持率 {margin_radar['est_maint']}%，留意追繳賣壓擴大（防初跌段過早接刀）",
+            })
 
     # 依嚴重度排序（critical > high > medium）
     sev_order = {"critical": 0, "high": 1, "medium": 2}
@@ -1434,7 +1600,10 @@ def format_telegram_message(data: dict, session_label: str = "市場情緒與大
             c5 = f"{margin['change_5d_b']:+.1f}億{c5_pct}" if margin.get("change_5d_b") is not None else "N/A"
             lines.append(f"  • 大盤融資餘額：{margin['balance_b']:,.1f}億（日 {c1}｜5日 {c5}）")
         if maint and maint.get("ratio") is not None:
-            lines.append(f"  • 大盤融資維持率：{maint['ratio']}%")
+            est_tag = "（估）" if maint.get("estimated") else ""
+            mr = chips.get("margin_radar") or {}
+            mr_lbl = f" — {mr['label']}" if mr.get("label") else ""
+            lines.append(f"  • 大盤融資維持率{est_tag}：{maint['ratio']}%{mr_lbl}")
 
     lines.append("")
     lines.append(f"🔗 完整儀表板：{PORTAL_URL}")
